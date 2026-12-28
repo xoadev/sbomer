@@ -4,7 +4,9 @@
 use crate::dockerfile::{self, Image};
 use crate::document::{self, Format};
 use crate::{reference, tracked};
+use regex::Regex;
 use serde_json::Value;
+use std::sync::LazyLock;
 
 pub fn is_action(file: &str) -> bool {
     ["action.yml", "action.yaml"].contains(&tracked::name(file)) && !file.split('/').any(|part| part == ".github")
@@ -15,6 +17,15 @@ pub struct Use {
     /// An action is named by its repository, `github/owner/name`, whatever directory of it is used.
     pub from: Image,
     pub is_image: bool,
+}
+
+/// Whether the version of an action always means the same: a whole commit, or a number with two parts at least, which
+/// its author does not move. A branch and a short commit can have a number too.
+pub fn is_pinned(version: &str) -> bool {
+    static PINNED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?:[0-9a-f]{40}|[0-9a-f]{64}|v?\d+(?:\.\d+)+(?:[-+][\w.+-]+)?)$").expect("a fixed expression")
+    });
+    PINNED.is_match(version)
 }
 
 pub fn uses(text: &str) -> Result<Vec<Use>, String> {
@@ -40,7 +51,8 @@ pub fn uses(text: &str) -> Result<Vec<Use>, String> {
         let (place, version) = used.split_once('@').unwrap_or((used, ""));
         let repository: Vec<_> = place.split('/').take(2).collect();
         let from = Image {
-            name: format!("github/{}", repository.join("/")),
+            // GitHub does not tell capitals apart.
+            name: format!("github/{}", repository.join("/").to_lowercase()),
             version: version.to_owned(),
             bytes: bytes.end - version.len()..bytes.end,
             ships: true,
@@ -57,7 +69,7 @@ mod tests {
 
     #[test]
     fn what_comes_from_outside_is_found_where_it_is_written() {
-        let text = "runs:\n  using: composite\n  steps:\n    - uses: actions/cache@0123abc # v1.2.3\n    - run: a\n    \
+        let text = "runs:\n  using: composite\n  steps:\n    - uses: Actions/Cache@0123abc # v1.2.3\n    - run: a\n    \
                     - uses: \"acme/tools/lint/fix@v4\"\n    - uses: ./own\n    - {uses: 'docker://a.example/b:4.5.6'}\n    \
                     - uses: acme/none\n";
         let found = uses(text).unwrap();
@@ -81,6 +93,16 @@ mod tests {
         assert!(docker("Dockerfile").is_empty());
         assert!(uses("name: a\n").unwrap().is_empty());
         assert!(uses("a: [").is_err());
+    }
+
+    #[test]
+    fn only_a_whole_commit_or_number_is_pinned() {
+        for version in ["0123456789abcdef0123456789abcdef01234567", "v1.2", "1.2.3", "v1.2.3-beta.1"] {
+            assert!(is_pinned(version), "{version}");
+        }
+        for version in ["", "v4", "main", "release-2", "releases/v1.2", "0123abc", "1.x"] {
+            assert!(!is_pinned(version), "{version}");
+        }
     }
 
     #[test]

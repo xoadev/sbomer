@@ -217,9 +217,11 @@ impl Finder<'_> {
             let name = if is_image {
                 self.image_name(&from.name)
             } else {
-                let line = &text[..from.bytes.start];
-                let place = line.rsplit([' ', '\t', '"', '\'', '\n']).next().unwrap_or(line);
-                fields.insert(0, format!(r#"/{}([^\s"']+)/"#, regex::escape(place)));
+                let line = text[..from.bytes.start].rsplit('\n').next().unwrap_or_default();
+                if let Some(start) = line.rfind("uses:") {
+                    let start = from.bytes.start - line.len() + start;
+                    fields.insert(0, expressions_from(text, start, from.bytes.clone()).swap_remove(0));
+                }
                 from.name
             };
             found.extend(self.first_or_note(&name, file, &fields.iter().map(String::as_str).collect::<Vec<_>>()));
@@ -346,22 +348,41 @@ fn without_repetitions(found: Vec<(Reference, Vec<Version>)>) -> Vec<(Reference,
     found.into_iter().filter(|reference| is_new(reference)).collect()
 }
 
-/// Expressions that read the version of an image in its line, without its variant, from the simplest to the one that says
-/// the whole line.
+/// Expressions that read the version of an image in its line, without its variant, from the simplest to those that say
+/// the whole line, and which one it is of the lines that start like it.
 fn expressions(text: &str, version: Range<usize>) -> Vec<String> {
+    let start = text[..version.start].rfind('\n').map_or(0, |newline| newline + 1);
+    let indent = text[start..].len() - text[start..].trim_start().len();
+    expressions_from(text, start + indent, version)
+}
+
+/// As `expressions`, for what comes before the version from a place of its line.
+fn expressions_from(text: &str, start: usize, version: Range<usize>) -> Vec<String> {
     let written = &text[version.clone()];
     let core = if written.contains('@') { written } else { reference::without_variant(written) };
-    let start = text[..version.start].rfind('\n').map_or(0, |newline| newline + 1);
     let end = text[version.start..].find('\n').map_or(text.len(), |newline| version.start + newline);
-    let group = if core.len() < written.len() && !core.contains('-') { r#"([^\s"'-]+)"# } else { r#"([^\s"']+)"# };
-    let before = regex::escape(text[start..version.start].trim_start());
+    // In a list or a map in one line, they end the value.
+    let is_in_line = text[version.end..].starts_with([',', '}', ']']);
+    let mut stops = if is_in_line { r#"\s"',}\]"# } else { r#"\s"'"# }.to_owned();
+    if core.len() < written.len() && !core.contains('-') {
+        stops.push('-');
+    }
+    let group = format!("([^{stops}]+)");
+    let start = start.min(version.start);
+    let written_before = &text[start..version.start];
+    let before = regex::escape(written_before);
     let after = regex::escape(text[version.start + core.len()..end].trim_end());
     let indent = if before.is_empty() { "" } else { r"^\s*" };
-    vec![
+    let mut found = vec![
         format!("/{before}{group}/"),
         format!("/{before}{group}{after}/"),
         format!("/(?m){indent}{before}{group}{after}\\s*$/"),
-    ]
+    ];
+    if !before.is_empty() {
+        let times = text[..version.start].matches(written_before).count();
+        found.push(format!("/(?s)^(?:.*?{before}){{{times}}}{group}/"));
+    }
+    found
 }
 
 fn yaml(config: &Config) -> String {

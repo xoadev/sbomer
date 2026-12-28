@@ -232,8 +232,8 @@ const ACTION: &str = "runs:
 #[test]
 fn what_a_published_action_uses_is_declared_and_checked() {
     let expected = r#"  shop:
-    - github/actions/cache: 'action.yml#/actions/cache@([^\s"'']+)/'
-    - github/acme/tools: 'action.yml#/acme/tools/lint@([^\s"'']+)/'
+    - github/actions/cache: 'action.yml#/uses: actions/cache@([^\s"'']+)/'
+    - github/acme/tools: 'action.yml#/uses: acme/tools/lint@([^\s"'']+)/'
     - tool: 'action.yml#/\- uses: docker://a\.example/tool:([^\s"''-]+)/'
 "#;
     let root =
@@ -259,6 +259,64 @@ fn what_a_published_action_uses_is_declared_and_checked() {
     let output = sbomer("init", root.path(), &[]);
     let note = "- action.yml: a version in an input's default or in a script is declared by hand\n";
     assert!(text(&output.stdout).contains(note));
+}
+
+#[test]
+fn an_action_used_at_two_versions_has_an_expression_for_each() {
+    let uses = |versions: &[&str]| {
+        let steps = versions.iter().map(|version| format!("    - uses: actions/cache@{version}\n"));
+        format!("runs:\n  steps:\n{}", steps.collect::<String>())
+    };
+    let root = tracked(&[("action.yml", &uses(&["1.2.3", "1.2.4", "1.2.3"]))]);
+    let expected = r#"  shop:
+    - github/actions/cache: 'action.yml#/(?s)^(?:.*?uses: actions/cache@){1}([^\s"'']+)/'
+    - github/actions/cache: 'action.yml#/(?s)^(?:.*?uses: actions/cache@){2}([^\s"'']+)/'
+    - github/actions/cache: 'action.yml#/(?s)^(?:.*?uses: actions/cache@){3}([^\s"'']+)/'
+"#;
+    assert_eq!(proposed(root.path()).replace(r"\- uses", "uses"), expected);
+    assert_check(
+        root.path(),
+        "different: github/actions/cache: 1.2.3 in action.yml:3, 1.2.4 in action.yml:4, 1.2.3 in action.yml:5\n",
+    );
+}
+
+#[test]
+fn an_action_can_be_used_in_flow_style_and_with_capitals() {
+    let commit = "0123456789abcdef0123456789abcdef01234567";
+    let action = format!(
+        "runs:\n  steps:\n    - {{uses: acme/y@{commit}, with: {{}}}}\n    - {{uses: Acme/X@{commit}}}\n    \
+         - {{uses: 'docker://a:1.2.3'}}\n"
+    );
+    let root = tracked(&[("action.yml", &action)]);
+    let written = proposed(root.path());
+    assert!(written.contains("github/acme/y: ") && written.contains("github/acme/x: "), "{written}");
+    assert_check(root.path(), "no problems\n");
+    let listed = sbomer("list", root.path(), &[]);
+    assert_eq!(text(&listed.stdout).matches(&format!("{commit}  action.yml")).count(), 2, "{}", text(&listed.stdout));
+}
+
+#[test]
+fn a_repository_does_not_declare_another_one_whose_name_ends_the_same() {
+    let action = "runs:\n  steps:\n    - uses: actions/cache@1.2.3\n    - uses: my-actions/cache@1.2.3\n";
+    let config = |name: &str| format!("components:\n  a:\n    - {name}: action.yml#/actions\\/cache@(\\S+)/\n");
+    let with = |name: &str| tracked(&[("action.yml", action), ("sbomer.yaml", &config(name))]);
+    let undeclared = "undeclared: github/my-actions/cache: no component names this use of action.yml\n";
+    assert_check(with("github/actions/cache").path(), undeclared);
+    assert_check(with("github/Actions/Cache").path(), undeclared);
+    assert_check(with("cache").path(), "no problems\n");
+
+    let root = tracked(&[("action.yml", action)]);
+    proposed(root.path());
+    assert_check(root.path(), "no problems\n");
+}
+
+#[test]
+fn a_branch_or_a_short_commit_of_an_action_moves() {
+    for version in ["release-2", "0123abc"] {
+        let root = tracked(&[("action.yml", &format!("runs:\n  steps:\n    - uses: a/b@{version}\n"))]);
+        proposed(root.path());
+        assert_check(root.path(), &format!("unpinned: github/a/b: {version} in action.yml:3\n"));
+    }
 }
 
 #[test]

@@ -54,7 +54,7 @@ pub fn problems(root: &Path, config: &Config, today: Date) -> Result<Vec<Problem
     let mut different = different(&readings);
     problems.extend(exceptions(&config.exceptions, &mut different, &broken, today));
     problems.extend(different.into_values());
-    problems.extend(unpinned(&readings));
+    problems.extend(unpinned(root, &readings));
     problems.extend(undeclared(root, config, &readings, &broken)?);
     Ok(problems)
 }
@@ -142,11 +142,19 @@ fn exceptions(
     problems
 }
 
-fn unpinned(readings: &[Reading]) -> Vec<Problem> {
+fn unpinned(root: &Path, readings: &[Reading]) -> Vec<Problem> {
     let mut problems = Vec::new();
     for Reading { reference, versions } in readings {
+        let text = Some(&reference.file).filter(|file| action::is_action(file));
+        let text = text.and_then(|file| reference::read_file(root, file).ok());
+        let uses = text.and_then(|text| action::uses(&text).ok()).unwrap_or_default();
+        let is_of_action = |version: &Version| {
+            let mut actions = uses.iter().filter(|used| !used.is_image);
+            actions.any(|used| version.positions.iter().any(|position| position.overlaps(&used.from.bytes)))
+        };
         for version in versions.iter().filter(|version| {
             let has_digest = is_image(reference) && version.text.contains("sha256:");
+            let is_pinned = if is_of_action(version) { action::is_pinned } else { is_pinned };
             !has_digest && !is_pinned(comparable(reference, version))
         }) {
             problems.push(Problem {
@@ -231,13 +239,19 @@ fn undeclared_inside(file: &str, what: &str, images: &[Image], readings: &[Readi
     by_name.into_iter().map(problem).collect()
 }
 
-/// Whether a reference reads the version of an image, by its name or with an expression.
+/// Whether a reference reads the version of an image, or of what an action uses, by its name or with an expression.
 fn declares(reading: &Reading, file: &str, images: &[Image], image: &Image) -> bool {
     if reading.reference.file != file {
         return false;
     }
     if let Target::Version { field: Field::Image(name), .. } = &reading.reference.target {
         return dockerfile::named(images, name).contains(&image);
+    }
+    // Its expression can read the use of another one, whose name ends in the same way.
+    let is_repository = |name: &str| name.starts_with("github/");
+    let name = reading.reference.name();
+    if is_repository(name) && is_repository(&image.name) && !name.eq_ignore_ascii_case(&image.name) {
+        return false;
     }
     let mut positions = reading.versions.iter().flat_map(|version| &version.positions);
     positions.any(|position| position.overlaps(&image.bytes))
