@@ -93,19 +93,36 @@ What `check` reports, always with its file:
 
 ### What goes in an SBOM
 
-- **Every package of the lockfiles**, `pnpm-lock.yaml` (version 9) and `Cargo.lock`, with its hash
-  and its relations. Any other lockfile makes the command fail: nothing is left out in silence.
+- **Every package of the lockfiles**, with what each lockfile says of it. Any other lockfile makes
+  the command fail: nothing is left out in silence.
+
+  | Lockfile                         | Hashes          | Relations | Tells development apart |
+  | -------------------------------- | --------------- | --------- | ----------------------- |
+  | `pnpm-lock.yaml`, version 9      | Yes             | Yes       | Yes                     |
+  | `Cargo.lock`                     | Yes             | Yes       | No                      |
+  | `deno.lock`, versions 4 and 5    | Not of modules  | Not of modules | No                 |
+  | `pubspec.lock`                   | Yes             | No        | Only what is asked for directly |
+  | `.terraform.lock.hcl`            | No              | No        | No                      |
+
+  A module that Deno imports by its URL is one package per version, not one per file. The hashes of
+  a Terraform or OpenTofu provider are of the archives of every platform, and are not in the SBOM.
+  Dart's and OpenTofu's formats have no version, so what sbomer does not know in them is an error.
+
+- **Gradle's `verification-metadata.xml`** can be declared, but it lists what a build downloads and
+  not what ships. The SBOM takes nothing from it and says it is incomplete, with a warning.
+
 - **The versions with a name.** What is known to only build or test (`pnpm`, `gradle`, `rust`… the
   list is in `src/sbom.rs`) has the scope `excluded`, and any other name is `required`.
+
 - **The images of every Dockerfile the component names**: `required` the base of the last stage and
   what that stage copies from an image, `excluded` the others.
 
-What is only for development is `excluded` where the lockfile tells it apart: pnpm's does, and
-Cargo's does not. Every importer of a pnpm workspace counts as shipped, and only its
-`devDependencies` are `excluded`. A pnpm package with a patch says so in its `pedigree`.
-`compositions` lists what has relations that no file says. The SBOM is checked against CycloneDX's
-schema before it is written, and carries no licenses, which lockfiles do not have. An image or a
-version that depends on a variable with no value makes the command fail.
+What is only for development is `excluded` where the lockfile tells it apart. Every importer of a
+pnpm workspace counts as shipped, and only its `devDependencies` are `excluded`. A pnpm package with
+a patch says so in its `pedigree`. `compositions` lists what has relations that no file says. The
+SBOM is checked against CycloneDX's schema before it is written, and carries no licenses, which
+lockfiles do not have. An image or a version that depends on a variable with no value makes the
+command fail.
 
 `--component-version` says the version of the component itself. The SBOM has the time it was made,
 or the one in [`SOURCE_DATE_EPOCH`](https://reproducible-builds.org/specs/source-date-epoch/), with

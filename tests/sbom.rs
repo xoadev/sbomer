@@ -155,9 +155,48 @@ fn the_sbom_says_the_version_of_the_component_and_when_it_was_made() {
 
 #[test]
 fn a_lockfile_with_no_reader_fails_and_is_named() {
-    let config = "components:\n  site:\n    - pnpm-lock.yaml\n    - site/deno.lock\n";
-    let root = repository(&[("sbomer.yaml", config), ("pnpm-lock.yaml", PNPM_LOCK), ("site/deno.lock", "{}")]);
-    assert_fails(&sbom(root.path(), "site"), 1, "site/deno.lock: sbomer cannot read this lockfile yet");
+    let config = "components:\n  site:\n    - pnpm-lock.yaml\n    - site/yarn.lock\n";
+    let root = repository(&[("sbomer.yaml", config), ("pnpm-lock.yaml", PNPM_LOCK), ("site/yarn.lock", "{}")]);
+    assert_fails(&sbom(root.path(), "site"), 1, "site/yarn.lock: sbomer cannot read this lockfile yet");
+}
+
+#[test]
+fn a_component_can_have_every_lockfile_and_gradle_s_is_a_warning() {
+    let deno = format!(
+        r#"{{"version": "5", "specifiers": {{"jsr:@a/b@1": "1.0.0"}}, "jsr": {{"@a/b@1.0.0": {{"integrity": "{ONES}"}}}}}}"#
+    );
+    let root = repository(&[
+        (
+            "sbomer.yaml",
+            "components:\n  app:\n    - deno.lock\n    - pubspec.lock\n    - .terraform.lock.hcl\n    - \
+             verification-metadata.xml\n    - flutter: pubspec.yaml#environment.flutter\n",
+        ),
+        ("deno.lock", &deno),
+        (
+            "pubspec.lock",
+            "packages:\n  flutter: {dependency: direct main, description: flutter, source: sdk, version: 0.0.0}\nsdks: {}\n",
+        ),
+        ("pubspec.yaml", "environment:\n  flutter: 7.8.9\n"),
+        (".terraform.lock.hcl", "provider \"r.example/a/cloud\" {\n  version = \"1.2.3\"\n}\n"),
+        ("verification-metadata.xml", "<verification-metadata/>\n"),
+    ]);
+    let output = sbom(root.path(), "app");
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(text(&output.stderr).starts_with("sbomer: warning: verification-metadata.xml: it lists what the build"));
+    let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let components = document["components"].as_array().unwrap();
+    let purls: Vec<_> = components.iter().map(|component| component["purl"].as_str().unwrap()).collect();
+    assert_eq!(
+        purls,
+        [
+            "pkg:generic/%40a/b@1.0.0?repository_url=https:%2F%2Fjsr.io",
+            "pkg:generic/a/cloud@1.2.3?repository_url=r.example",
+            "pkg:generic/flutter@7.8.9",
+            "pkg:pub/flutter@7.8.9",
+        ]
+    );
+    let incomplete = &document["compositions"][0];
+    assert_eq!((&incomplete["aggregate"], &incomplete["dependencies"][0]), (&json!("incomplete"), &json!("app")));
 }
 
 #[test]

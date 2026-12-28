@@ -2,8 +2,6 @@
 //! ask for is followed from them.
 
 use crate::package::{self, Hash, Kind, Package, Packages, Relations, Scope};
-use base64::Engine;
-use base64::prelude::BASE64_STANDARD;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -178,7 +176,10 @@ impl Lockfile {
             kind: Kind::Library,
             name: name.to_owned(),
             version: version.map(str::to_owned),
-            hashes: locked.resolution.hashes().map_err(|error| format!("`{key}`: {error}"))?,
+            hashes: match &locked.resolution.integrity {
+                Some(integrity) => Hash::from_integrity(integrity).map_err(|error| format!("`{key}`: {error}"))?,
+                None => BTreeSet::new(),
+            },
             patches: patch.map(|hash| format!("Patched by pnpm, with the patch of hash {hash}")).into_iter().collect(),
             direct: false,
             scope: Scope::Required,
@@ -223,26 +224,6 @@ impl Resolution {
         }
         let directory = self.directory.as_ref().map(|directory| format!("file:{directory}"));
         Some(("download_url", self.tarball.clone().or(directory)?))
-    }
-
-    /// `integrity` is one or more `<algorithm>-<base64>`.
-    fn hashes(&self) -> Result<BTreeSet<Hash>, String> {
-        let hashes = self.integrity.iter().flat_map(|integrity| integrity.split_whitespace());
-        let hash = |integrity: &str| {
-            let (algorithm, digest) = integrity.split_once('-')?;
-            let algorithm = match algorithm {
-                "sha1" => "SHA-1",
-                "sha256" => "SHA-256",
-                "sha384" => "SHA-384",
-                "sha512" => "SHA-512",
-                _ => return None,
-            };
-            let bytes = BASE64_STANDARD.decode(digest).ok()?;
-            Some(Hash { algorithm, hex: bytes.iter().map(|byte| format!("{byte:02x}")).collect() })
-        };
-        hashes
-            .map(|integrity| hash(integrity).ok_or_else(|| format!("cannot read its integrity, {integrity}")))
-            .collect()
     }
 }
 

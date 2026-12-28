@@ -1,11 +1,11 @@
-use crate::config::{Component, Config, FILE, Field, Target};
+use crate::config::{Component, Config, FILE, Field, Reference, Target};
 use crate::cyclonedx::Product;
 use crate::dockerfile::{self, Image};
 use crate::package::{self, Hash, Kind, Package, Packages, Relations, Scope};
 use crate::problem::Problem;
 use crate::reference::{self, Version};
 use crate::{Outcome, cyclonedx, lockfile};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use time::OffsetDateTime;
 
@@ -43,11 +43,12 @@ pub fn run(root: &Path, config: &Config, name: &str, version: Option<&str>) -> R
         let names: Vec<_> = config.components.iter().map(|component| component.name.as_str()).collect();
         format!("{FILE} has no component `{name}`, only {}", names.join(", "))
     })?;
-    let written = packages(root, component).and_then(|packages| {
-        cyclonedx::write(&Product { name, version, made }, &packages).map_err(|error| format!("sbomer: {error}\n"))
+    let written = packages(root, component).and_then(|(packages, warnings)| {
+        let document = cyclonedx::write(&Product { name, version, made }, &packages);
+        document.map(|document| (document, warnings)).map_err(|error| format!("sbomer: {error}\n"))
     });
     Ok(match written {
-        Ok(stdout) => Outcome { stdout, stderr: String::new(), problems: false },
+        Ok((stdout, stderr)) => Outcome { stdout, stderr, problems: false },
         Err(stderr) => Outcome { stdout: String::new(), stderr, problems: true },
     })
 }
@@ -60,28 +61,35 @@ fn made(source_date_epoch: Option<&str>) -> Result<OffsetDateTime, String> {
     time.ok_or_else(|| format!("SOURCE_DATE_EPOCH is `{seconds}`, and not the seconds since 1970"))
 }
 
-/// Everything a component names. An error is the lines that say all that is wrong.
-fn packages(root: &Path, component: &Component) -> Result<Packages, String> {
+/// Everything a component names, and the lines that warn of what it does not have. An error is the lines that say all
+/// that is wrong.
+fn packages(root: &Path, component: &Component) -> Result<(Packages, String), String> {
     let mut packages = Packages::default();
     let mut errors = String::new();
-    let mut images: BTreeMap<&str, Vec<Image>> = BTreeMap::new();
+    let mut warnings = String::new();
+    let mut readings = Vec::new();
     for reference in &component.references {
+        match reference::read(root, reference) {
+            Ok(versions) => readings.push((reference, versions)),
+            Err(reason) => errors += &format!("{}\n", Problem::broken(reference, &reason)),
+        }
+    }
+    let named = named(&readings);
+    let mut images: BTreeMap<&str, Vec<Image>> = BTreeMap::new();
+    for (reference, versions) in &readings {
         let file = reference.file.as_str();
-        let versions = match reference::read(root, reference) {
-            Ok(versions) => versions,
-            Err(reason) => {
-                errors += &format!("{}\n", Problem::broken(reference, &reason));
-                continue;
-            }
-        };
         let added = reference::read_file(root, file).and_then(|text| match &reference.target {
-            Target::Lockfile => lockfile::read(file, &text, &mut packages),
+            Target::Lockfile => {
+                let warning = lockfile::read(file, &text, &named, &mut packages)?;
+                warnings += &warning.map(|warning| format!("sbomer: warning: {file}: {warning}\n")).unwrap_or_default();
+                Ok(())
+            }
             Target::Version { name, field } => {
                 let is_image = dockerfile::is_dockerfile(file) && {
                     let images = images.entry(file).or_insert_with(|| dockerfile::images(&text));
-                    matches!(field, Field::Image(_)) || images.iter().any(|image| reads(&versions, image))
+                    matches!(field, Field::Image(_)) || images.iter().any(|image| reads(versions, image))
                 };
-                if is_image { Ok(()) } else { add_named(name, &versions, &mut packages) }
+                if is_image { Ok(()) } else { add_named(name, versions, &mut packages) }
             }
         });
         if let Err(error) = added {
@@ -93,7 +101,22 @@ fn packages(root: &Path, component: &Component) -> Result<Packages, String> {
             errors += &format!("sbomer: {file}: {error}\n");
         }
     }
-    if errors.is_empty() { Ok(packages) } else { Err(errors) }
+    if errors.is_empty() { Ok((packages, warnings)) } else { Err(errors) }
+}
+
+/// The version of each name, without an image's variant. A name with several has none.
+fn named(readings: &[(&Reference, Vec<Version>)]) -> HashMap<String, String> {
+    let mut found: HashMap<String, BTreeSet<&str>> = HashMap::new();
+    for (reference, versions) in readings {
+        if let Target::Version { name, field } = &reference.target {
+            let is_image = matches!(field, Field::Image(_));
+            let versions = versions.iter().map(|version| version.text.as_str());
+            let versions = versions.map(|version| if is_image { reference::without_variant(version) } else { version });
+            found.entry(name.clone()).or_default().extend(versions);
+        }
+    }
+    found.retain(|_, versions| versions.len() == 1);
+    found.into_iter().map(|(name, versions)| (name, versions.into_iter().collect())).collect()
 }
 
 /// Whether an expression reads the version of an image, which is then the image's and not another package's.

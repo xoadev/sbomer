@@ -1,5 +1,7 @@
 //! What a component is made of, whatever the format it is read from or written in.
 
+use base64::Engine;
+use base64::prelude::BASE64_STANDARD;
 use packageurl::PackageUrl;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -34,6 +36,32 @@ pub struct Hash {
     pub hex: String,
 }
 
+impl Hash {
+    pub fn sha256(hex: &str) -> Self {
+        Hash { algorithm: "SHA-256", hex: hex.to_owned() }
+    }
+
+    /// From npm's `integrity`, one or more `<algorithm>-<base64>`.
+    pub fn from_integrity(integrity: &str) -> Result<BTreeSet<Self>, String> {
+        let hash = |integrity: &str| {
+            let (algorithm, digest) = integrity.split_once('-')?;
+            let algorithm = match algorithm {
+                "sha1" => "SHA-1",
+                "sha256" => "SHA-256",
+                "sha384" => "SHA-384",
+                "sha512" => "SHA-512",
+                _ => return None,
+            };
+            let bytes = BASE64_STANDARD.decode(digest).ok()?;
+            Some(Hash { algorithm, hex: bytes.iter().map(|byte| format!("{byte:02x}")).collect() })
+        };
+        integrity
+            .split_whitespace()
+            .map(|integrity| hash(integrity).ok_or_else(|| format!("cannot read its integrity, {integrity}")))
+            .collect()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Package {
     pub purl: String,
@@ -50,6 +78,24 @@ pub struct Package {
     /// The purls of the packages it needs.
     pub needs: BTreeSet<String>,
     pub relations: Relations,
+}
+
+impl Package {
+    /// One that ships and that the component does not ask for itself, of which nothing else is known.
+    pub fn new(purl: String, kind: Kind, name: &str, version: Option<&str>) -> Self {
+        Package {
+            purl,
+            kind,
+            name: name.to_owned(),
+            version: version.map(str::to_owned),
+            hashes: BTreeSet::new(),
+            patches: BTreeSet::new(),
+            direct: false,
+            scope: Scope::Required,
+            needs: BTreeSet::new(),
+            relations: Relations::Unknown,
+        }
+    }
 }
 
 /// The packages of a component, one per purl, in order.
