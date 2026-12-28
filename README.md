@@ -126,11 +126,15 @@ What `check` reports, always with its file:
   | `.terraform.lock.hcl`               | No             | No             | No                              |
   | `Package.resolved`, versions 1 to 3 | No             | No             | No                              |
   | `sdkDependencies.txt`               | Yes            | Yes            | It has none                     |
+  | `uv.lock`, version 1                | No             | Yes            | Yes                             |
 
   A module that Deno imports by its URL is one package per version, not one per file. The hashes of
   a Terraform or OpenTofu provider are of the archives of every platform, and are not in the SBOM.
   Dart's, OpenTofu's and Android's formats have no version, so what sbomer does not know in them is
   an error.
+
+  The hashes of `uv.lock` are of files, the source and a wheel per platform: none is the package's,
+  and they are not in the SBOM. Its `dev-dependencies` are what is only for development.
 
   The hash of a JSR package is that of its version's manifest, which has the ones of its files.
 

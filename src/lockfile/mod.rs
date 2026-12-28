@@ -5,6 +5,7 @@ mod pnpm;
 mod pub_dart;
 mod swift;
 mod terraform;
+mod uv;
 
 use crate::package::Packages;
 use crate::{address, tracked};
@@ -23,12 +24,13 @@ pub fn read(file: &str, text: &str, named: &HashMap<String, String>, packages: &
         "deno.lock" => deno::read(text, packages),
         "pnpm-lock.yaml" => pnpm::read(text, packages),
         "pubspec.lock" => pub_dart::read(text, named, packages),
+        "uv.lock" => uv::read(text, packages),
         ".terraform.lock.hcl" => terraform::read(text, packages),
         ANDROID_LIBRARIES => android::read(text, packages),
         SWIFT_PACKAGES => swift::read(text, packages),
         VERIFICATION_METADATA => Ok(()),
         _ => Err("sbomer cannot read this lockfile yet, only .terraform.lock.hcl, Cargo.lock, Package.resolved, \
-                  deno.lock, pnpm-lock.yaml, pubspec.lock and sdkDependencies.txt"
+                  deno.lock, pnpm-lock.yaml, pubspec.lock, sdkDependencies.txt and uv.lock"
             .to_owned()),
     };
     read.map_err(address::message)

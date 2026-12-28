@@ -301,6 +301,31 @@ fn the_secrets_of_a_deno_lockfile_are_not_written() {
 }
 
 #[test]
+fn the_secrets_of_a_uv_lockfile_are_not_written() {
+    let source = |name: &str, source: &str| {
+        format!("[[package]]\nname = \"{name}\"\nversion = \"1.0.0\"\nsource = {{ {source} }}\n")
+    };
+    let lockfile = [
+        "version = 1\n".to_owned(),
+        source("private", "registry = \"https://user:s3cret@h.example/simple?token=s3cret\""),
+        source("forked", "git = \"https://s3cret@h.example/forked?rev=s3cret#0123abc\""),
+        source("ball", "url = \"https://h.example/ball.whl?token=s3cret\""),
+        source("local", "path = \"/home/s3cret/local.whl\""),
+    ];
+    assert_keeps_the_secret(
+        "uv.lock",
+        &lockfile.concat(),
+        &[
+            "pkg:pypi/private@1.0.0?repository_url=https:%2F%2Fh.example%2Fsimple\"",
+            "pkg:pypi/forked@1.0.0?vcs_url=git%2Bhttps:%2F%2Fh.example%2Fforked%400123abc\"",
+            "pkg:pypi/ball@1.0.0?download_url=https:%2F%2Fh.example%2Fball.whl\"",
+            "pkg:pypi/local@1.0.0?download_url=file:%2F%2F.\"",
+        ],
+        ("https://user:s3cret@h.example", "https://user:s3/cret@h.example"),
+    );
+}
+
+#[test]
 fn the_secrets_of_a_dart_lockfile_are_not_written() {
     let lockfile = format!(
         "packages:
