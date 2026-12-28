@@ -14,5 +14,5 @@ jobs:
     uses: xoadev/xoa-base/.github/workflows/release-draft.yml@b43e6e521c272356cb56272c6a665ec57da6ab40 # v0.5.9
     with:
       # What ends up in the binary.
-      paths: src,Cargo.toml,Cargo.lock,rust-toolchain.toml,.cargo
+      paths: src,schema,Cargo.toml,Cargo.lock,rust-toolchain.toml,.cargo
       title: sbomer

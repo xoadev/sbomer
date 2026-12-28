@@ -1,10 +1,22 @@
 # sbomer
 
 A command-line tool that keeps the versions of a repository honest. One file, `sbomer.yaml`, names
-its components and points at where each version is written, without repeating it; sbomer reads that
-file and the ones it points at. It is one static binary, with no service, no token and no network.
+its components and points at where each version is written, without repeating it. sbomer reads that
+file and the ones it points at, says what does not add up and writes the SBOM of each component. It
+is one static binary, with no service, no token and no network.
 
 **In testing**: until 1.0, a release may change `sbomer.yaml` or the output.
+
+## Install
+
+Each [release](https://github.com/xoadev/sbomer/releases) has a binary for Linux on x86-64 and on
+arm64. With [`gh`](https://cli.github.com):
+
+```sh
+gh release download --repo xoadev/sbomer --pattern "sbomer-*-linux-$(uname -m)" --output sbomer
+gh attestation verify sbomer --repo xoadev/sbomer
+install -m 0755 sbomer ~/.local/bin/sbomer
+```
 
 ## `sbomer.yaml`
 
@@ -58,6 +70,13 @@ exceptions:
 
 - `sbomer list`: each component's versions, and the file and line each comes from.
 - `sbomer check`: fails when the versions do not add up, to stop a pull request.
+- `sbomer sbom <component>`: writes the component's SBOM to stdout, in CycloneDX 1.6 JSON.
+
+```sh
+sbomer list
+sbomer check
+sbomer sbom server > server.cdx.json
+```
 
 What `check` reports, always with its file:
 
@@ -72,8 +91,24 @@ What `check` reports, always with its file:
 - **Broken reference**, as in `list`.
 - **An exception** that has expired, or whose versions no longer differ.
 
-`--root <dir>` reads another repository than the current directory, and `--json` prints JSON, whose
-`format` changes when something in it is renamed or removed.
+### What goes in an SBOM
+
+- **Every package of the lockfiles**, `pnpm-lock.yaml` (version 9) and `Cargo.lock`, with its hash
+  and its relations. Any other lockfile makes the command fail: nothing is left out in silence.
+- **The versions with a name.** What is known to only build or test (`pnpm`, `gradle`, `rust`… the
+  list is in `src/sbom.rs`) has the scope `excluded`, and any other name is `required`.
+- **The images of every Dockerfile the component names**: `required` the base of the last stage and
+  what that stage copies from an image, `excluded` the others.
+
+What is only for development is `excluded` where the lockfile tells it apart: pnpm's does, and
+Cargo's does not. `compositions` lists what has relations that no file says. The SBOM is checked
+against CycloneDX's schema before it is written, and carries no licenses, which lockfiles do not
+have, and no date, so the same files always give the same SBOM.
+
+### Options
+
+`--root <dir>` reads another repository than the current directory. In `list` and `check`, `--json`
+prints JSON, whose `format` changes when something in it is renamed or removed.
 
 | Exit code | Means                                       |
 | --------- | ------------------------------------------- |

@@ -13,6 +13,8 @@ A command-line tool that reads the versions a repository declares, through its `
   the files it tracks.
 - **Every version read keeps its file and its position** (`src/reference.rs`), so that it can be
   changed without reformatting the file. Tests check that the position holds exactly the version.
+- **A lockfile's packages go through `src/package.rs`**, which knows nothing of the file they come
+  from (`src/lockfile/`) nor of the format they are written in (`src/cyclonedx.rs`).
 - **A new dependency builds for both musl targets without a C compiler**:
   `make cli ARCH="x86_64 aarch64"`.
 - **This repository is public**: test cases are invented, never taken from a private repository.

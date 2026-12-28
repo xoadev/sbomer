@@ -1,0 +1,148 @@
+use crate::config::{Component, Config, FILE, Field, Target};
+use crate::dockerfile::{self, Image};
+use crate::package::{self, Hash, Kind, Package, Packages, Relations, Scope};
+use crate::problem::Problem;
+use crate::reference::{self, Version};
+use crate::{Outcome, cyclonedx, lockfile};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+/// Names of what builds or tests a component and does not ship in it. Any other name is taken as shipping.
+const TOOLS: [&str; 24] = [
+    "agp",
+    "android-gradle-plugin",
+    "bazel",
+    "buf",
+    "cargo",
+    "chromium",
+    "cmake",
+    "cocoapods",
+    "corepack",
+    "cypress",
+    "fastlane",
+    "gradle",
+    "make",
+    "maven",
+    "npm",
+    "opentofu",
+    "playwright",
+    "pnpm",
+    "protoc",
+    "rust",
+    "terraform",
+    "uv",
+    "xcode",
+    "yarn",
+];
+
+pub fn run(root: &Path, config: &Config, name: &str) -> Result<Outcome, String> {
+    let component = config.components.iter().find(|component| component.name == name).ok_or_else(|| {
+        let names: Vec<_> = config.components.iter().map(|component| component.name.as_str()).collect();
+        format!("{FILE} has no component `{name}`, only {}", names.join(", "))
+    })?;
+    let written = packages(root, component)
+        .and_then(|packages| cyclonedx::write(name, &packages).map_err(|error| format!("sbomer: {error}\n")));
+    Ok(match written {
+        Ok(stdout) => Outcome { stdout, stderr: String::new(), problems: false },
+        Err(stderr) => Outcome { stdout: String::new(), stderr, problems: true },
+    })
+}
+
+/// Everything a component names. An error is the lines that say all that is wrong.
+fn packages(root: &Path, component: &Component) -> Result<Packages, String> {
+    let mut packages = Packages::default();
+    let mut errors = String::new();
+    let mut images: BTreeMap<&str, Vec<Image>> = BTreeMap::new();
+    for reference in &component.references {
+        let file = reference.file.as_str();
+        let versions = match reference::read(root, reference) {
+            Ok(versions) => versions,
+            Err(reason) => {
+                errors += &format!("{}\n", Problem::broken(reference, &reason));
+                continue;
+            }
+        };
+        let added = reference::read_file(root, file).and_then(|text| match &reference.target {
+            Target::Lockfile => lockfile::read(file, &text, &mut packages),
+            Target::Version { name, field } => {
+                let is_image = dockerfile::is_dockerfile(file) && {
+                    let images = images.entry(file).or_insert_with(|| dockerfile::images(&text));
+                    matches!(field, Field::Image(_)) || images.iter().any(|image| reads(&versions, image))
+                };
+                if is_image { Ok(()) } else { add_named(name, &versions, &mut packages) }
+            }
+        });
+        if let Err(error) = added {
+            errors += &format!("sbomer: {file}: {error}\n");
+        }
+    }
+    for (file, images) in images {
+        if let Err(error) = images.iter().try_for_each(|image| add_image(image, &mut packages)) {
+            errors += &format!("sbomer: {file}: {error}\n");
+        }
+    }
+    if errors.is_empty() { Ok(packages) } else { Err(errors) }
+}
+
+/// Whether an expression reads the version of an image, which is then the image's and not another package's.
+fn reads(versions: &[Version], image: &Image) -> bool {
+    versions.iter().flat_map(|version| &version.positions).any(|position| position.overlaps(&image.bytes))
+}
+
+fn add_named(name: &str, versions: &[Version], packages: &mut Packages) -> Result<(), String> {
+    for version in versions {
+        let text = Some(version.text.as_str()).filter(|text| !text.is_empty());
+        packages.add(Package {
+            purl: package::purl("generic", name, text, &[])?,
+            kind: Kind::Program,
+            name: name.to_owned(),
+            version: text.map(str::to_owned),
+            hashes: BTreeSet::new(),
+            direct: true,
+            scope: if TOOLS.contains(&name) { Scope::Excluded } else { Scope::Required },
+            needs: BTreeSet::new(),
+            relations: Relations::Unknown,
+        });
+    }
+    Ok(())
+}
+
+fn add_image(image: &Image, packages: &mut Packages) -> Result<(), String> {
+    let (tag, digest) = match image.version.split_once('@') {
+        Some((tag, digest)) => (Some(tag), Some(digest)),
+        None if image.version.starts_with("sha256:") => (None, Some(image.version.as_str())),
+        None => (Some(image.version.as_str()).filter(|tag| !tag.is_empty()), None),
+    };
+    let hash = digest.and_then(|digest| digest.strip_prefix("sha256:"));
+    packages.add(Package {
+        purl: image_purl(&image.name, tag, digest)?,
+        kind: Kind::Image,
+        name: image.name.clone(),
+        version: tag.or(digest).map(str::to_owned),
+        hashes: hash.map(|hex| Hash { algorithm: "SHA-256", hex: hex.to_owned() }).into_iter().collect(),
+        direct: true,
+        scope: if image.ships { Scope::Required } else { Scope::Excluded },
+        needs: BTreeSet::new(),
+        relations: Relations::Unknown,
+    });
+    Ok(())
+}
+
+/// An `oci` one with the digest, or else a `docker` one with the tag: each type identifies an image by one of them.
+fn image_purl(name: &str, tag: Option<&str>, digest: Option<&str>) -> Result<String, String> {
+    let host = name.split_once('/').filter(|(host, _)| host.contains(['.', ':']) || *host == "localhost");
+    if let Some(digest) = digest {
+        let repository = match host {
+            Some(_) => name.to_owned(),
+            None if name.contains('/') => format!("docker.io/{name}"),
+            None => format!("docker.io/library/{name}"),
+        };
+        let mut qualifiers = vec![("repository_url", repository.as_str())];
+        qualifiers.extend(tag.map(|tag| ("tag", tag)));
+        return package::purl("oci", name.rsplit('/').next().unwrap_or(name), Some(digest), &qualifiers);
+    }
+    match host {
+        Some((host, path)) => package::purl("docker", path, tag, &[("repository_url", host)]),
+        None => package::purl("docker", name, tag, &[]),
+    }
+}

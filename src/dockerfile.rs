@@ -2,7 +2,7 @@
 
 use crate::reference::BYTE_ORDER_MARK;
 use regex::Regex;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::LazyLock;
@@ -35,6 +35,14 @@ pub struct Image {
     pub version: String,
     /// Where the version is written: an ARG's default, when the image takes it from one.
     pub bytes: Range<usize>,
+    /// Whether what it has ends in the image: it is a base of the last stage, or that stage copies from it.
+    pub ships: bool,
+}
+
+struct Stage {
+    name: Option<String>,
+    /// The stage it starts from, when it is not an image from outside.
+    base: Option<usize>,
 }
 
 /// The images a name stands for: those with that full name, or else those whose last part it is.
@@ -52,38 +60,52 @@ pub fn named<'images>(images: &'images [Image], name: &str) -> Vec<&'images Imag
 pub fn images(text: &str) -> Vec<Image> {
     let mut images = Vec::new();
     let mut arguments: HashMap<&str, Range<usize>> = HashMap::new();
-    let mut stages: HashSet<String> = HashSet::new();
-    let mut in_a_stage = false;
+    let mut stages: Vec<Stage> = Vec::new();
+    // The stage of each image that is copied into it or its base, and not only mounted for a RUN.
+    let mut stage_of: Vec<Option<usize>> = Vec::new();
     for Instruction { start, text: instruction } in instructions(text) {
         let in_text = |found: regex::Match<'_>| start + found.start()..start + found.end();
         if let Some(from) = FROM.captures(&instruction) {
-            in_a_stage = true;
             let reference =
                 Expanded::new(text, in_text(from.get(1).expect("FROM's group 1 always matches")), &arguments);
-            if reference.text != "scratch" && !stages.contains(&reference.text.to_lowercase()) {
+            let base = stage_named(&stages, &reference.text);
+            if reference.text != "scratch" && base.is_none() {
                 images.push(reference.image());
+                stage_of.push(Some(stages.len()));
             }
-            if let Some(stage) = from.get(2) {
-                stages.insert(stage.as_str().to_lowercase());
-            }
+            stages.push(Stage { name: from.get(2).map(|name| name.as_str().to_lowercase()), base });
         } else if ARG.is_match(&instruction) {
-            for argument in DEFAULT.captures_iter(&instruction).filter(|_| !in_a_stage) {
+            for argument in DEFAULT.captures_iter(&instruction).filter(|_| stages.is_empty()) {
                 let name = in_text(argument.get(1).expect("the name always matches"));
                 let default = argument.iter().skip(2).flatten().next().expect("one of the values always matches");
                 arguments.insert(&text[name], in_text(default));
             }
         } else {
-            for copied in COPY_FROM.captures_iter(&instruction).chain(MOUNT_FROM.captures_iter(&instruction)) {
-                let source = copied.get(1).expect("the group always matches");
-                let is_stage = stages.contains(&source.as_str().to_lowercase())
-                    || source.as_str().bytes().all(|byte| byte.is_ascii_digit());
-                if !is_stage {
+            let copied = COPY_FROM.captures_iter(&instruction).map(|copied| (copied, stages.len().checked_sub(1)));
+            let mounted = MOUNT_FROM.captures_iter(&instruction).map(|mounted| (mounted, None));
+            for (source, stage) in copied.chain(mounted) {
+                let source = source.get(1).expect("the group always matches");
+                let is_number = source.as_str().bytes().all(|byte| byte.is_ascii_digit());
+                if !is_number && stage_named(&stages, source.as_str()).is_none() {
                     images.push(Expanded::new(text, in_text(source), &HashMap::new()).image());
+                    stage_of.push(stage);
                 }
             }
         }
     }
+    let mut shipped = stages.len().checked_sub(1);
+    while let Some(stage) = shipped {
+        for (image, _) in images.iter_mut().zip(&stage_of).filter(|(_, of)| **of == Some(stage)) {
+            image.ships = true;
+        }
+        shipped = stages[stage].base;
+    }
     images
+}
+
+fn stage_named(stages: &[Stage], name: &str) -> Option<usize> {
+    let name = name.to_lowercase();
+    stages.iter().rposition(|stage| stage.name.as_ref() == Some(&name))
 }
 
 struct Instruction {
@@ -198,7 +220,7 @@ impl Expanded {
         let name = name.trim_start_matches("docker.io/").trim_start_matches("library/").to_owned();
         let version = self.text[start..].to_owned();
         let bytes = self.source(start..self.text.len());
-        Image { name, version, bytes }
+        Image { name, version, bytes, ships: false }
     }
 
     /// Where a range of the expanded text is written: in the variable it takes something from, if there is one.
@@ -291,6 +313,16 @@ mod tests {
             found(text),
             [image("node", "1.2.3", "1.2.3"), image("deno", "4.5.6", "4.5.6"), image("bun", "7.8.9", "7.8.9")]
         );
+    }
+
+    #[test]
+    fn what_the_last_stage_starts_from_or_copies_ships() {
+        let ships = |text: &str| {
+            images(text).into_iter().filter(|image| image.ships).map(|image| image.name).collect::<Vec<_>>()
+        };
+        assert_eq!(ships("FROM build:1 AS a\nCOPY --from=tool:1 / /\nFROM base:1\nCOPY --from=a / /\n"), ["base"]);
+        assert_eq!(ships("FROM base:1 AS a\nFROM other:1\nFROM a\nCOPY --from=tool:1 / /\n"), ["base", "tool"]);
+        assert_eq!(ships("FROM base:1\nRUN --mount=from=tool:1,target=/t true\n"), ["base"]);
     }
 
     #[test]

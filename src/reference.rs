@@ -44,6 +44,10 @@ impl Position {
             text: text[bytes.clone()].to_owned(),
         }
     }
+
+    pub fn overlaps(&self, bytes: &Range<usize>) -> bool {
+        self.start < bytes.end && bytes.start < self.end
+    }
 }
 
 /// The versions a reference reads, none for a lockfile. More than one only for an image's variants (`1.2.3` and

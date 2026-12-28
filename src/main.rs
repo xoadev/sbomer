@@ -1,10 +1,14 @@
 mod check;
 mod config;
+mod cyclonedx;
 mod dockerfile;
 mod document;
 mod list;
+mod lockfile;
+mod package;
 mod problem;
 mod reference;
+mod sbom;
 
 use clap::{Args, Parser, Subcommand};
 use std::io::{ErrorKind, Write};
@@ -39,6 +43,14 @@ enum Command {
     List(Common),
     /// Fail when the versions do not add up: different, unpinned or undeclared
     Check(Common),
+    /// Write the SBOM of a component to stdout, in CycloneDX 1.6 JSON
+    Sbom {
+        /// Its name in sbomer.yaml
+        component: String,
+        /// The repository to read
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+    },
 }
 
 #[derive(Args)]
@@ -85,6 +97,7 @@ fn run(command: &Command) -> Result<Outcome, String> {
             let config = read_config(&common.root)?;
             check::run(&common.root, &config, common.json)
         }
+        Command::Sbom { component, root } => sbom::run(root, &read_config(root)?, component),
     }
 }
 

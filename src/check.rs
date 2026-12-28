@@ -279,7 +279,7 @@ fn declares(reading: &Reading, file: &str, images: &[Image], image: &Image) -> b
         return dockerfile::named(images, name).contains(&image);
     }
     let mut positions = reading.versions.iter().flat_map(|version| &version.positions);
-    positions.any(|position| position.start < image.bytes.end && image.bytes.start < position.end)
+    positions.any(|position| position.overlaps(&image.bytes))
 }
 
 fn carries_versions(file: &str) -> bool {

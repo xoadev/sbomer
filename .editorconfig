@@ -25,3 +25,7 @@ indent_style = tab
 # LICENSE is the text as published.
 [{*.rs,*.md,LICENSE}]
 indent_size = unset
+
+# CycloneDX's, as published.
+[schema/*.json]
+indent_size = unset
