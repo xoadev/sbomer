@@ -92,6 +92,10 @@ fn an_image_or_a_version_that_a_variable_leaves_unknown_fails() {
             "Dockerfile: which image `b:$UNSET` is cannot be known: `$UNSET`",
         ),
         ("FROM b:1.2.3\nCOPY --from=${IMAGE} / /\nRUN tool@1.2.3\n", "Dockerfile: which image `${IMAGE}` is"),
+        (
+            "ARG V=1.2.3\nFROM b:$V\nCOPY --from=tool:$V / /\nRUN tool@1.2.3\n",
+            "`$V` is in a `from`, where Docker replaces no variable",
+        ),
         ("FROM b:1.2.3\nRUN tool@$TOOL\n", "Dockerfile: `tool` is `$TOOL`, a variable"),
     ] {
         let root = repository(&[("sbomer.yaml", config), ("Dockerfile", dockerfile)]);

@@ -161,7 +161,7 @@ impl Lockfile {
         let at = snapshot.get(1..).and_then(|rest| rest.find('@')).ok_or_else(invalid)? + 1;
         let (name, address) = (&snapshot[..at], &snapshot[at + 1..]);
         let (address, suffixes) = address.split_at(address.find('(').unwrap_or(address.len()));
-        let patch = suffixes.split(['(', ')']).find_map(|suffix| suffix.strip_prefix("patch_hash="));
+        let patch = patch_hash(suffixes);
         let key = format!("{name}@{address}");
         let locked = self.packages.get(&key).ok_or_else(|| format!("`{key}` is not in `packages`"))?;
         let is_version = !address.contains([':', '/']);
@@ -186,6 +186,18 @@ impl Lockfile {
             relations: if locked.bundled_dependencies.is_some() { Relations::Partial } else { Relations::Complete },
         })
     }
+}
+
+/// The hash of a package's own patch, from what follows its version: `(patch_hash=…)(peer@1.0.0(patch_hash=…))`. What is
+/// inside a peer is the peer's.
+fn patch_hash(suffixes: &str) -> Option<&str> {
+    let mut depth = 0;
+    let own = suffixes.split_inclusive(['(', ')']).find(|part| {
+        let is_own = depth == 1 && part.starts_with("patch_hash=");
+        depth += if part.ends_with('(') { 1 } else { -1 };
+        is_own
+    });
+    own.and_then(|part| part.strip_prefix("patch_hash=")).map(|hash| hash.trim_end_matches(')'))
 }
 
 /// A path from a directory, as `importers` writes it: `.`, `packages/a`, `../a`.
@@ -336,6 +348,20 @@ snapshots:
         let patched: Vec<_> = packages.iter().filter(|package| !package.patches.is_empty()).collect();
         assert_eq!((patched.len(), patched[0].purl.as_str()), (1, "pkg:npm/only-dev@2.0.0"));
         assert!(patched[0].patches.iter().all(|patch| patch.ends_with("hash ab")));
+    }
+
+    #[test]
+    fn the_patch_of_a_peer_is_not_the_package_s() {
+        assert_eq!(patch_hash("(patch_hash=ab)(peer@3.0.0(patch_hash=cd))"), Some("ab"));
+        assert_eq!(patch_hash("(other@1.0.0(deep@1.0.0))(patch_hash=ab)"), Some("ab"));
+        assert_eq!(patch_hash("(peer@3.0.0)"), None);
+        assert_eq!(patch_hash(""), None);
+
+        let text = LOCKFILE.replace("(peer@3.0.0)", "(peer@3.0.0(patch_hash=cd))");
+        let text = text.replace("  peer@3.0.0: {}", "  peer@3.0.0(patch_hash=cd): {}");
+        let packages = read(&text.replace("{peer: 3.0.0}", "{peer: 3.0.0(patch_hash=cd)}")).unwrap();
+        let patched: Vec<_> = packages.iter().filter(|package| !package.patches.is_empty()).collect();
+        assert_eq!((patched.len(), patched[0].name.as_str()), (1, "peer"));
     }
 
     #[test]

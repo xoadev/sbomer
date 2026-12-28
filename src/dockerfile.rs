@@ -37,6 +37,8 @@ pub struct Image {
     pub bytes: Range<usize>,
     /// Whether what it has ends in the image: it is a base of the last stage, or that stage copies from it.
     pub ships: bool,
+    /// Whether it can take a variable: only the `FROM` of a stage, and not a `--from` nor a mount.
+    pub takes_variables: bool,
 }
 
 impl Image {
@@ -106,7 +108,8 @@ pub fn images(text: &str) -> Vec<Image> {
                 let source = source.get(1).expect("the group always matches");
                 let is_number = source.as_str().bytes().all(|byte| byte.is_ascii_digit());
                 if !is_number && stage_named(&stages, source.as_str()).is_none() {
-                    images.push(Expanded::new(text, in_text(source), &HashMap::new()).image());
+                    let image = Expanded::new(text, in_text(source), &HashMap::new()).image();
+                    images.push(Image { takes_variables: false, ..image });
                     stage_of.push(stage);
                 }
             }
@@ -257,7 +260,7 @@ impl Expanded {
         let name = name.trim_start_matches("docker.io/").trim_start_matches("library/").to_owned();
         let version = self.text[start..].to_owned();
         let bytes = self.source(start..self.text.len());
-        Image { name, version, bytes, ships: false }
+        Image { name, version, bytes, ships: false, takes_variables: true }
     }
 
     /// Where a range of the expanded text is written: in the variable it takes something from, if there is one.

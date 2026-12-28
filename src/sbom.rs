@@ -125,10 +125,12 @@ fn add_named(name: &str, versions: &[Version], packages: &mut Packages) -> Resul
 
 fn add_image(image: &Image, packages: &mut Packages) -> Result<(), String> {
     if let Some(variable) = image.unknown_variable() {
-        return Err(format!(
-            "which image `{}` is cannot be known: `{variable}` has no value in the file",
-            image.reference()
-        ));
+        let reason = if image.takes_variables {
+            "has no value in the file"
+        } else {
+            "is in a `from`, where Docker replaces no variable: name a stage that starts from the image"
+        };
+        return Err(format!("which image `{}` is cannot be known: `{variable}` {reason}", image.reference()));
     }
     let (tag, digest) = match image.version.split_once('@') {
         Some((tag, digest)) => (Some(tag), Some(digest)),
