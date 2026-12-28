@@ -400,7 +400,10 @@ fn what_the_build_leaves_is_added_from_anywhere() {
 fn a_named_gradle_is_enough_to_warn_of_android() {
     let config = "components:\n  app:\n    - gradle: a.sh#GRADLE\n";
     let root = repository(&[("sbomer.yaml", config), ("a.sh", "GRADLE=1.2.3\n"), ("sdkDependencies.txt", ANDROID)]);
-    assert!(text(&sbom(root.path(), "app").stderr).contains("the native libraries of Android"));
+    assert!(
+        text(&sbom(root.path(), "app").stderr)
+            .contains("the native libraries of Android, if it is an Android app, are not")
+    );
     let android = root.path().join("sdkDependencies.txt");
     let output = sbomer("sbom", root.path(), &["app", "--add", android.to_str().unwrap()]);
     assert_eq!((text(&output.stderr), output.status.code()), ("", Some(0)));

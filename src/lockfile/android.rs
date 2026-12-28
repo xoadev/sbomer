@@ -16,6 +16,9 @@ const PUBLIC_REPOSITORIES: [&str; 4] = [
     "https://maven.google.com",
 ];
 
+/// Far more than any real file has. A message inside another one is freed by recursion, which a hostile file could use up.
+const MAX_DEPTH: usize = 16;
+
 pub fn read(text: &str, packages: &mut Packages) -> Result<(), String> {
     let file = Message::parse(text)?;
     file.knows(&["library", "library_dependencies", "module_dependencies", "repositories"])?;
@@ -129,7 +132,9 @@ impl Message {
                 value = Some((field.take().ok_or_else(unknown)?, Value::Bytes(bytes)));
             } else if let Some(sign) = token.name("sign") {
                 match sign.as_bytes() {
-                    b"{" => open.push((field.take().ok_or_else(unknown)?, Message::default())),
+                    b"{" if open.len() <= MAX_DEPTH => {
+                        open.push((field.take().ok_or_else(unknown)?, Message::default()))
+                    }
                     b"}" if field.is_none() && open.len() > 1 => {
                         value = open.pop().map(|(name, message)| (name, Value::Message(message)));
                     }
@@ -344,6 +349,7 @@ repositories {
             ("\\002", "\\q", "line 33"),
             ("\\002", "\\777", "line 33"),
             ("  }\n}\n", "  }\n", "it is cut short"),
+            ("library {", &"library {".repeat(200_000), "sbomer does not know the format of its line 2"),
         ] {
             let changed = FILE.replacen(from, to, 1);
             assert_ne!(changed, FILE);

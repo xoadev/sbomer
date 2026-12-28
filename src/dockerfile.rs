@@ -15,12 +15,12 @@ static MOUNT_FROM: LazyLock<Regex> = LazyLock::new(|| pattern(r"--mount=(?:\S*,)
 /// A whole word: `<<<` is a string for the command, and the `<<` of `$((1<<2))` is inside a word.
 static HEREDOC: LazyLock<Regex> = LazyLock::new(|| pattern(r#"^\d*<<(-?)["']?([^<"']+)["']?$"#));
 static RUN: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?i)^RUN\s"));
-/// The package managers of the systems, with their options before the verb, in a line or in the list of the exec form.
+/// A system's package manager as a command, and its verb as a word of the same command, whatever is between them. The
+/// commas and the quotes are those of the exec form.
 static INSTALL: LazyLock<Regex> = LazyLock::new(|| {
-    let (space, option) = (r#"[\s",\\]+"#, r#"-[^\s",]+[\s",\\]+(?:[^\s",=]+=[^\s",]+[\s",\\]+)?"#);
-    pattern(&format!(
-        r"\b(?:(apk){space}(?:{option})*(add)|(apt-get|apt|microdnf|dnf|yum){space}(?:{option})*(install))\b"
-    ))
+    let (before, between) = (r#"(?:^|[\s;&|()'"`/])"#, r#"[ \t",'](?:[^;&|\n]*?[ \t",'])??"#);
+    let after = r#"(?:$|[\s;&|()'",`])"#;
+    pattern(&format!("{before}(?:(apk){between}(add)|(apt-get|apt|microdnf|dnf|yum){between}(install)){after}"))
 });
 static VARIABLE: LazyLock<Regex> = LazyLock::new(|| pattern(r"\$(?:(\w+)|\{(\w+)(?::?-([^}]*))?\})"));
 
@@ -147,9 +147,10 @@ pub fn read(text: &str) -> Dockerfile {
                 }
             }
             for (part, start) in [(instruction.as_str(), start), (&text[heredocs.clone()], heredocs.start)] {
-                let found = INSTALL.captures_iter(part).filter(|_| RUN.is_match(&instruction));
+                let shell = without_comments(part);
+                let found = INSTALL.captures_iter(&shell).filter(|_| RUN.is_match(&instruction));
                 installs.extend(found.zip(std::iter::repeat(current)).map(|(command, stage)| {
-                    let at = start + command.get(0).map_or(0, |command| command.start());
+                    let at = start + command.get(1).or(command.get(3)).map_or(0, |tool| tool.start());
                     let line = text[..at].matches('\n').count() + 1;
                     let (tool, verb) = [(1, 2), (3, 4)]
                         .into_iter()
@@ -166,6 +167,39 @@ pub fn read(text: &str) -> Dockerfile {
     }
     let installs = installs.into_iter().filter(|(stage, _)| stage.is_some_and(|stage| shipping.contains(&stage)));
     Dockerfile { images, installs: installs.map(|(_, install)| install).collect() }
+}
+
+/// The commands of a shell, each byte in its place, with spaces for the comments and for what continues a line.
+fn without_comments(shell: &str) -> String {
+    let mut quote = None;
+    let mut in_comment = false;
+    let mut before = ' ';
+    let mut text = String::with_capacity(shell.len());
+    let mut characters = shell.chars().peekable();
+    while let Some(character) = characters.next() {
+        in_comment = in_comment && character != '\n';
+        if character == '\\' && !in_comment && quote != Some('\'') {
+            let escaped = characters.next_if(|next| *next != '\r');
+            let is_line = escaped.is_none_or(|escaped| escaped == '\n');
+            text.push(if is_line { ' ' } else { character });
+            text.extend(escaped.map(|escaped| if escaped == '\n' { ' ' } else { escaped }));
+            before = if is_line { ' ' } else { 'x' };
+            continue;
+        }
+        match quote {
+            Some(open) if open == character => quote = None,
+            None if !in_comment && matches!(character, '"' | '\'') => quote = Some(character),
+            None if character == '#' && (before.is_whitespace() || ";&|(".contains(before)) => in_comment = true,
+            _ => {}
+        }
+        if in_comment {
+            text.extend(std::iter::repeat_n(' ', character.len_utf8()));
+        } else {
+            text.push(character);
+        }
+        before = character;
+    }
+    text
 }
 
 /// The last stage, and those it takes something from, directly or through another.
@@ -455,6 +489,12 @@ mod tests {
             ("RUN [\"microdnf\", \"-y\", \"install\", \"a\"]", 2, "microdnf install"),
             ("RUN <<EOF\nset -e\ndnf install -y a\nEOF", 4, "dnf install"),
             ("RUN yum install a && true", 2, "yum install"),
+            ("RUN apt-get -t bookworm install x", 2, "apt-get install"),
+            ("RUN apk --repository http://h.example/a add x", 2, "apk add"),
+            ("RUN dnf -c f install x", 2, "dnf install"),
+            ("RUN apt-get -o Dpkg::Options::=\"--force-confold\" install x", 2, "apt-get install"),
+            ("RUN echo \"a # b\" 'it # is' a#b; /sbin/apk add x", 2, "apk add"),
+            ("RUN <<EOF\n# don't\napt-get -y \\\n  install a\nEOF", 4, "apt-get install"),
         ] {
             let expected = [(line, command.to_owned())];
             assert_eq!(installs(&format!("FROM a:1\n{run}\n")), expected, "{run}");
@@ -465,7 +505,19 @@ mod tests {
             );
             assert_eq!(installs(&format!("FROM a:1 AS b\n{run}\nFROM scratch\n")), [], "{run}");
         }
-        for run in ["RUN apt-get update && ./install", "RUN snapk add a", "COPY apk add", "RUN npm install"] {
+        for run in [
+            "RUN apt-get update && ./install",
+            "RUN apt-get update; install a b",
+            "RUN apt-get update \\\n  | install a b",
+            "RUN <<EOF\napt-get update\ninstall a b\nEOF",
+            "RUN snapk add a",
+            "RUN apk info added",
+            "COPY apk add",
+            "RUN npm install",
+            "RUN echo ok # apk add x",
+            "RUN echo ok;# apk add x",
+            "RUN <<EOF\n# apt-get install x\ntrue # ñ apk add x\nEOF",
+        ] {
             assert_eq!(installs(&format!("FROM a:1\n{run}\n")), [], "{run}");
         }
     }

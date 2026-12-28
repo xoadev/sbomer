@@ -141,10 +141,10 @@ fn without_native_libraries(component: &Component, added: &[PathBuf], with_packa
     let has_metadata =
         component.references.iter().any(|reference| tracked::name(&reference.file) == VERIFICATION_METADATA)
             || added.iter().any(|file| file.ends_with(VERIFICATION_METADATA));
-    let platforms = [
-        (has_metadata || is_named("gradle"), "Android", ANDROID_LIBRARIES),
-        (is_named("xcode"), "iOS", SWIFT_PACKAGES),
-    ];
+    // A server can be built with Gradle too.
+    let android = if has_metadata { "Android" } else { "Android, if it is an Android app," };
+    let platforms =
+        [(has_metadata || is_named("gradle"), android, ANDROID_LIBRARIES), (is_named("xcode"), "iOS", SWIFT_PACKAGES)];
     let missing = platforms.into_iter().filter(|(is_built, _, file)| *is_built && !with_packages.contains(*file));
     let warning = |(_, platform, file): (bool, &str, &str)| {
         format!(

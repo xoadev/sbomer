@@ -153,19 +153,26 @@ fn is_makefile(file: &str) -> bool {
     ["makefile", "gnumakefile"].contains(&name.as_str()) || name.ends_with(".mk")
 }
 
-/// In a script the value is a word, that a `;` ends. In a Makefile it is the rest of the line.
+/// In a script the value is a word, that a `;` ends. In a Makefile it is the rest of the line, but for a recipe's, which
+/// starts with a tab and is a script.
 fn variable(file: &str, text: &str, name: &str) -> Result<Vec<Found>, String> {
-    let value = if is_makefile(file) { r"[^\s#](?:[^\n#]*[^\s#])?|" } else { r"[^\s#;]*" };
-    let assignment = format!(
-        r#"(?m)^[ \t]*(?:(?:export|readonly|local|declare|override)[ \t]+(?:-\w+[ \t]+)*)*{}[ \t]*(?:\?|:{{1,3}})?=[ \t]*("[^"\n]*"|'[^'\n]*'|{value})"#,
-        regex::escape(name)
-    );
-    let assignment = Regex::new(&assignment).map_err(|error| error.to_string())?;
-    let found: Vec<_> = assignment
-        .captures_iter(text)
-        .filter_map(|assigned| assigned.get(1))
-        .map(|value| plain(text, value.range()))
-        .collect::<Result<_, _>>()?;
+    let script = r"[^\s#;]*";
+    let forms = if is_makefile(file) {
+        vec![(" *", r"[^\s#](?:[^\n#]*[^\s#])?|"), (r"\t[ \t@+-]*", script)]
+    } else {
+        vec![(r"[ \t]*", script)]
+    };
+    let mut found = Vec::new();
+    for (start, value) in forms {
+        let assignment = format!(
+            r#"(?m)^{start}(?:(?:export|readonly|local|declare|override)[ \t]+(?:-\w+[ \t]+)*)*{}[ \t]*(?:\?|:{{1,3}})?=[ \t]*("[^"\n]*"|'[^'\n]*'|{value})"#,
+            regex::escape(name)
+        );
+        let assignment = Regex::new(&assignment).map_err(|error| error.to_string())?;
+        let values = assignment.captures_iter(text).filter_map(|assigned| assigned.get(1));
+        found.extend(values.map(|value| plain(text, value.range())).collect::<Result<Vec<_>, _>>()?);
+    }
+    found.sort_by_key(|(_, bytes)| bytes.start);
     if found.is_empty() { Err(format!("the file does not set `{name}`")) } else { Ok(found) }
 }
 
@@ -281,6 +288,8 @@ mod tests {
         }
         assert_reads("a.sh", "TOOL", &format!("TOOL={image}\n"), "images", 1, 6);
         assert_reads("Makefile", "TOOL", "TOOL =\nOTHER = 1\n", "", 1, 7);
+        assert_reads("Makefile", "TOOL", "a:\n\tTOOL=1.2.3; echo ok\n", "1.2.3", 2, 7);
+        assert_reads("Makefile", "TOOL", "a:\n\t@export TOOL=1.2.3 && echo ok\n", "1.2.3", 2, 15);
     }
 
     #[test]
