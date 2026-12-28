@@ -140,6 +140,9 @@ fn exceptions(entries: Vec<Spanned<ExceptionEntry>>) -> Result<Vec<Exception>, S
     let exceptions = entries.into_iter().map(|entry| {
         let line = entry.referenced.line();
         let ExceptionEntry { name, until, reason } = entry.value;
+        if name.trim().is_empty() || reason.trim().is_empty() {
+            return Err(format!("line {line}: an exception needs a name and a reason"));
+        }
         if !names.insert(name.clone()) {
             return Err(format!("line {line}: `{name}` already has an exception"));
         }
@@ -232,6 +235,9 @@ mod tests {
         assert!(with(&node.repeat(2)).unwrap_err().contains("line 4: `node` already has an exception"));
         assert!(with("  - {name: node, until: 2027-02-30, reason: why}\n").unwrap_err().contains("is not a date"));
         assert!(with("  - {name: node, until: 2027-06-30}\n").unwrap_err().contains("reason"));
+        for empty in [node.replace("why", "' '"), node.replace("node", "''")] {
+            assert!(with(&empty).unwrap_err().contains("line 3: an exception needs a name and a reason"));
+        }
     }
 
     #[test]

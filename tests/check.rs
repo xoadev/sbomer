@@ -176,6 +176,52 @@ fn an_exception_hides_a_difference_until_it_expires_or_is_not_needed() {
 }
 
 #[test]
+fn two_digests_of_the_same_tag_are_different() {
+    let root = with(&[
+        ("server/Dockerfile", "FROM node:1.2.3@sha256:aa\n"),
+        ("tools/Dockerfile", "FROM node:1.2.3@sha256:bb\n"),
+    ]);
+    let versions = json!(["1.2.3@sha256:aa", "1.2.3@sha256:bb"]);
+    assert_problems(root.path(), &[json!(["different", "node", ["server/Dockerfile", "tools/Dockerfile"], versions])]);
+}
+
+#[test]
+fn a_dockerfile_that_cannot_be_read_is_a_problem_and_the_rest_is_still_checked() {
+    let root = with(&[("site/yarn.lock", ""), ("deleted/Dockerfile", "FROM node:1.2.3\n")]);
+    std::fs::create_dir(root.path().join("a")).unwrap();
+    std::fs::write(root.path().join("a/Dockerfile"), b"FROM node:1.2.3 # \xff\n").unwrap();
+    std::os::unix::fs::symlink("/etc/hostname", root.path().join("a/out.Dockerfile")).unwrap();
+    git(root.path(), &["add", "--all"]);
+    std::fs::remove_file(root.path().join("deleted/Dockerfile")).unwrap();
+    let undeclared =
+        ["a/Dockerfile", "a/out.Dockerfile", "site/yarn.lock"].map(|file| json!(["undeclared", file, [file], []]));
+    assert_problems(root.path(), &undeclared);
+}
+
+#[test]
+fn the_repository_of_a_git_hook_is_not_the_one_it_reads() {
+    let (hook, root) = (with(&[]), with(&[("site/yarn.lock", "")]));
+    let output = Command::new(env!("CARGO_BIN_EXE_sbomer"))
+        .args(["check", "--root"])
+        .arg(root.path())
+        .env("GIT_DIR", hook.path().join(".git"))
+        .env("GIT_WORK_TREE", hook.path())
+        .env("GIT_INDEX_FILE", hook.path().join(".git/index"))
+        .output()
+        .unwrap();
+    assert!(text(&output.stdout).starts_with("undeclared: site/yarn.lock"), "{}", text(&output.stdout));
+}
+
+#[test]
+fn a_directory_with_nothing_tracked_exits_with_2() {
+    let root = repository(&SOUND);
+    git(root.path(), &["init", "--quiet"]);
+    let output = sbomer("check", root.path(), &[]);
+    assert!(text(&output.stderr).contains("git tracks no file in"), "{}", text(&output.stderr));
+    assert_eq!(output.status.code(), Some(2));
+}
+
+#[test]
 fn a_directory_that_is_not_a_git_repository_exits_with_2() {
     let output = sbomer("check", repository(&SOUND).path(), &[]);
     assert!(text(&output.stderr).contains("not a git repository"), "{}", text(&output.stderr));

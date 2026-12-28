@@ -9,6 +9,8 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
+pub const BYTE_ORDER_MARK: char = '\u{feff}';
+
 /// A version as a file writes it, and each place where it does.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Version {
@@ -32,6 +34,7 @@ pub struct Position {
 impl Position {
     fn new(text: &str, bytes: &Range<usize>) -> Self {
         let before = &text[..bytes.start];
+        let before = before.strip_prefix(BYTE_ORDER_MARK).unwrap_or(before);
         let line_start = before.rfind('\n').map_or(0, |newline| newline + 1);
         Position {
             line: before.matches('\n').count() + 1,
@@ -46,11 +49,11 @@ impl Position {
 /// The versions a reference reads, none for a lockfile. More than one only for an image's variants (`1.2.3` and
 /// `1.2.3-slim`). An error says why the reference is broken.
 pub fn read(root: &Path, reference: &Reference) -> Result<Vec<Version>, String> {
-    let path = inside(root, &reference.file)?;
     let Target::Version { field, .. } = &reference.target else {
+        let path = inside(root, &reference.file)?;
         return if path.is_file() { Ok(Vec::new()) } else { Err("it is not a file".to_owned()) };
     };
-    let text = std::fs::read_to_string(&path).map_err(|error| format!("cannot read the file: {error}"))?;
+    let text = read_file(root, &reference.file)?;
     let found = match field {
         Field::Path(format, keys) => {
             let bytes = document::locate(*format, &text, keys)?;
@@ -61,13 +64,14 @@ pub fn read(root: &Path, reference: &Reference) -> Result<Vec<Version>, String> 
         Field::Expression(expression) => matches(&text, expression),
     };
     let versions = grouped(&text, found);
-    let same = |version: &Version| match field {
-        Field::Image(_) => without_variant(&version.text) == without_variant(&versions[0].text),
-        _ => version.text == versions[0].text,
-    };
+    let is_image = matches!(field, Field::Image(_));
+    let all_same = versions.iter().enumerate().all(|(index, version)| {
+        // `grouped` leaves no two with the same text.
+        versions[..index].iter().all(|before| is_image && same_image_version(&before.text, &version.text))
+    });
     if versions.is_empty() {
         Err("nothing matches in the file".to_owned())
-    } else if !versions.iter().all(same) {
+    } else if !all_same {
         let texts: Vec<_> = versions.iter().map(|version| version.text.as_str()).collect();
         Err(format!("it matches several versions: {}", texts.join(", ")))
     } else {
@@ -85,6 +89,11 @@ pub fn inside(root: &Path, file: &str) -> Result<PathBuf, String> {
     };
     let path = resolve(&root.join(file))?;
     if path.starts_with(resolve(root)?) { Ok(path) } else { Err("it is a link out of the repository".to_owned()) }
+}
+
+/// The text of a file of the repository.
+pub fn read_file(root: &Path, file: &str) -> Result<String, String> {
+    std::fs::read_to_string(inside(root, file)?).map_err(|error| format!("cannot read the file: {error}"))
 }
 
 type Found = (String, Range<usize>);
@@ -156,10 +165,25 @@ static NUMBERED_TAG: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// `1.2.3` for `1.2.3-slim@sha256:…`, but `1.2.3-rc.1` is a version of its own. A tag that is no number (`nonroot`) has
-/// no version but itself.
+/// no version but itself, nor does a digest alone.
 pub fn without_variant(image_version: &str) -> &str {
     let tag = NUMBERED_TAG.captures(image_version).and_then(|tag| tag.get(1));
-    tag.map_or(image_version, |tag| tag.as_str())
+    tag.map_or_else(|| image_version.split('@').next().unwrap_or_default(), |tag| tag.as_str())
+}
+
+/// Whether two images have the same version. The digests decide when they are of the same tag, which has then moved.
+pub fn same_image_version(one: &str, other: &str) -> bool {
+    let split = |version: &str| match version.split_once('@') {
+        Some((tag, digest)) => (Some(tag.to_owned()), Some(digest.to_owned())),
+        None if version.starts_with("sha256:") => (None, Some(version.to_owned())),
+        None => (Some(version.to_owned()), None),
+    };
+    let ((tag, digest), (other_tag, other_digest)) = (split(one), split(other));
+    match (digest, other_digest) {
+        (Some(digest), Some(other_digest)) if digest == other_digest => true,
+        (Some(_), Some(_)) if tag == other_tag => false,
+        _ => without_variant(one) == without_variant(other),
+    }
 }
 
 #[cfg(test)]
@@ -284,12 +308,37 @@ mod tests {
             ("1.2.3-rc.1", "1.2.3-rc.1"),
             ("1.2.3-rc1-slim", "1.2.3-rc1"),
             ("1.2.3-beta-slim", "1.2.3-beta"),
-            ("nonroot@sha256:ab", "nonroot@sha256:ab"),
+            ("nonroot@sha256:ab", "nonroot"),
             ("sha256:ab", "sha256:ab"),
             ("", ""),
         ] {
             assert_eq!(without_variant(tag), version, "{tag}");
         }
+    }
+
+    #[test]
+    fn the_same_tag_with_two_digests_is_two_versions() {
+        for (one, other, is_same) in [
+            ("1.2.3@sha256:aa", "1.2.3@sha256:bb", false),
+            ("1.2.3-slim@sha256:aa", "1.2.3@sha256:bb", true),
+            ("1.2.3@sha256:aa", "1.2.3", true),
+            ("nonroot@sha256:aa", "nonroot@sha256:bb", false),
+            ("nonroot@sha256:aa", "nonroot", true),
+            ("sha256:aa", "sha256:bb", false),
+            ("sha256:aa", "1.2.3@sha256:aa", true),
+            ("1.2.3", "1.2.4", false),
+        ] {
+            assert_eq!(same_image_version(one, other), is_same, "{one} {other}");
+            assert_eq!(same_image_version(other, one), is_same, "{other} {one}");
+        }
+        let error = read_text("Dockerfile", "node", "FROM node:1@sha256:aa\nFROM node:1-slim\nFROM node:1@sha256:bb\n");
+        assert!(error.unwrap_err().contains("several versions"));
+    }
+
+    #[test]
+    fn a_byte_order_mark_is_not_part_of_the_first_line() {
+        let versions = read_text("Dockerfile", "node", "\u{feff}FROM node:1.2.3\n").unwrap();
+        assert_eq!((versions[0].text.as_str(), versions[0].positions[0].column), ("1.2.3", 11));
     }
 
     #[test]

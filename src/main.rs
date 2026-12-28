@@ -20,6 +20,7 @@ const VERSION: &str = match option_env!("SBOMER_VERSION") {
 const JSON_FORMAT: u32 = 1;
 
 const PROBLEMS_FOUND: u8 = 1;
+/// Also when the command itself cannot be done.
 const WRONG_USAGE: u8 = 2;
 
 /// Reads sbomer.yaml, which names a repository's components and where each of their versions is written.
@@ -63,7 +64,7 @@ fn main() -> ExitCode {
             eprint!("{}", outcome.stderr);
             if let Err(error) = print(&outcome.stdout) {
                 eprintln!("sbomer: cannot write the output: {error}");
-                return ExitCode::from(PROBLEMS_FOUND);
+                return ExitCode::from(WRONG_USAGE);
             }
             ExitCode::from(if outcome.problems { PROBLEMS_FOUND } else { 0 })
         }
@@ -89,9 +90,7 @@ fn run(command: &Command) -> Result<Outcome, String> {
 
 fn read_config(root: &Path) -> Result<config::Config, String> {
     let path = root.join(config::FILE);
-    let text = reference::inside(root, config::FILE)
-        .and_then(|file| std::fs::read_to_string(file).map_err(|error| error.to_string()))
-        .map_err(|error| format!("{}: {error}", path.display()))?;
+    let text = reference::read_file(root, config::FILE).map_err(|error| format!("{}: {error}", path.display()))?;
     config::parse(&text).map_err(|error| format!("{}: {error}", path.display()))
 }
 

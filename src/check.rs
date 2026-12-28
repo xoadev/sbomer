@@ -6,6 +6,7 @@ use crate::{JSON_FORMAT, Outcome};
 use indexmap::{IndexMap, IndexSet};
 use regex::Regex;
 use serde_json::json;
+use std::io::ErrorKind;
 use std::path::Path;
 use std::process::Command;
 use std::sync::LazyLock;
@@ -105,6 +106,14 @@ fn comparable<'version>(reference: &Reference, version: &'version Version) -> &'
     if is_image(reference) { reference::without_variant(&version.text) } else { &version.text }
 }
 
+fn differ((reference, version): (&Reference, &Version), (other, other_version): (&Reference, &Version)) -> bool {
+    if is_image(reference) && is_image(other) {
+        !reference::same_image_version(&version.text, &other_version.text)
+    } else {
+        comparable(reference, version) != comparable(other, other_version)
+    }
+}
+
 fn is_image(reference: &Reference) -> bool {
     matches!(reference.target, Target::Version { field: Field::Image(_), .. })
 }
@@ -116,7 +125,9 @@ fn different<'config>(readings: &[Reading<'config>]) -> IndexMap<&'config str, P
         by_name.entry(reference.name()).or_default().extend(versions.iter().map(|version| (*reference, version)));
     }
     by_name.retain(|_, found| {
-        found.iter().map(|(reference, version)| comparable(reference, version)).collect::<IndexSet<_>>().len() > 1
+        let differs =
+            |(index, one): (usize, &(&Reference, &Version))| found[..index].iter().any(|other| differ(*one, *other));
+        found.iter().enumerate().any(differs)
     });
     let problem = |(name, found): (&'config str, Vec<(&Reference, &Version)>)| {
         let places: Vec<_> = found.iter().map(|(reference, version)| place(&reference.file, version)).collect();
@@ -208,20 +219,27 @@ fn undeclared(
 ) -> Result<Vec<Problem>, String> {
     let mut problems = Vec::new();
     for file in tracked_files(root)? {
+        // Still tracked until the deletion is staged.
+        let is_deleted = root.join(&file).symlink_metadata().is_err_and(|error| error.kind() == ErrorKind::NotFound);
         let is_declared = config.references().any(|reference| reference.file == file);
-        if dockerfile::is_dockerfile(&file) {
-            // A deleted file is still tracked until the deletion is staged, and a link out is not the repository's.
-            let Ok(path) = reference::inside(root, &file) else { continue };
-            let text = std::fs::read_to_string(path).map_err(|error| format!("{file}: {error}"))?;
-            let images = dockerfile::images(&text);
-            if !is_declared && !images.is_empty() {
+        let is_broken = broken.iter().any(|reference| reference.file == file);
+        if is_deleted || is_broken {
+            continue;
+        }
+        if !dockerfile::is_dockerfile(&file) {
+            if !is_declared && carries_versions(&file) {
+                problems.push(undeclared_file(&file, "no component names it"));
+            }
+            continue;
+        }
+        match reference::read_file(root, &file).map(|text| dockerfile::images(&text)) {
+            Err(reason) => problems.push(undeclared_file(&file, &format!("nothing says what it takes: {reason}"))),
+            Ok(images) if is_declared => problems.extend(undeclared_images(&file, &images, readings)),
+            Ok(images) if images.is_empty() => {}
+            Ok(images) => {
                 let names = unique(images.iter().map(|image| image.name.clone())).join(", ");
                 problems.push(undeclared_file(&file, &format!("no component names it, and it takes {names}")));
-            } else if !broken.iter().any(|reference| reference.file == file) {
-                problems.extend(undeclared_images(&file, &images, readings));
             }
-        } else if !is_declared && carries_versions(&file) && root.join(&file).exists() {
-            problems.push(undeclared_file(&file, "no component names it"));
         }
     }
     Ok(problems)
@@ -269,16 +287,35 @@ fn carries_versions(file: &str) -> bool {
     LOCKFILES.contains(&name) || TOOL_FILES.contains(&name) || COMPOSE_FILE.is_match(name)
 }
 
+/// What git tells a hook about the repository it runs for, which may not be the one to read.
+const GIT_ENVIRONMENT: [&str; 7] = [
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_PREFIX",
+    "GIT_WORK_TREE",
+];
+
 /// The files git tracks under `root`, relative to it.
 fn tracked_files(root: &Path) -> Result<Vec<String>, String> {
-    let output = Command::new("git").arg("-C").arg(root).args(["ls-files", "-z"]).output();
+    let mut git = Command::new("git");
+    git.arg("-C").arg(root).args(["ls-files", "-z"]);
+    for variable in GIT_ENVIRONMENT {
+        git.env_remove(variable);
+    }
     let output =
-        output.map_err(|error| format!("cannot run git, which says what files the repository has: {error}"))?;
+        git.output().map_err(|error| format!("cannot run git, which says what files the repository has: {error}"))?;
     if !output.status.success() {
         return Err(format!("git ls-files: {}", String::from_utf8_lossy(&output.stderr).trim()));
     }
     let files = output.stdout.split(|byte| *byte == 0).filter(|file| !file.is_empty());
-    Ok(files.map(|file| String::from_utf8_lossy(file).into_owned()).collect())
+    let files: Vec<_> = files.map(|file| String::from_utf8_lossy(file).into_owned()).collect();
+    if files.is_empty() {
+        return Err(format!("git tracks no file in {}, so there is nothing to check", root.display()));
+    }
+    Ok(files)
 }
 
 #[cfg(test)]

@@ -33,9 +33,11 @@ depends on the file:
 | Any                | `/expression/`, whose first group is the version  | `Dockerfile#/pnpm@(\S+)/`              |
 
 A field may match several times while every match gives the same version. An image's variant does
-not count: `1.2.3-slim` is `1.2.3`. No match, several versions, or a file that does not exist is a
-broken reference. So is a short image name that fits two images of the file, and a file that is a
-link out of the repository.
+not count: `1.2.3-slim` is `1.2.3`, and so is `1.2.3-dev`. Only `alpha`, `beta`, `canary`, `ea`,
+`next`, `nightly`, `pre`, `preview`, `rc` and `snapshot` make a pre-release, which is another
+version. The same tag with two digests is two versions. No match, several versions, or a file that
+does not exist is a broken reference. So is a short image name that fits two images of the file, and
+a file that is a link out of the repository.
 
 A path is split at its dots, so a key with a dot in it needs an expression. An expression follows
 the syntax of Rust's [`regex`](https://docs.rs/regex/latest/regex/#syntax). In YAML, quote a
@@ -43,7 +45,7 @@ reference that has a `:` or a `#` beside a space.
 
 ### Exceptions
 
-A name whose versions differ on purpose, until a day that is still included:
+A name whose versions differ on purpose, until a day that is still included, in UTC:
 
 ```yaml
 exceptions:
@@ -65,7 +67,8 @@ What `check` reports, always with its file:
 - **Undeclared**: a file git tracks that carries versions and that no component names: a lockfile, a
   Dockerfile, an image inside a declared one, or a file that pins a tool (`.nvmrc`,
   `rust-toolchain.toml`, a compose file…). `src/check.rs` has them all. Workflows and manifests with
-  a lockfile are not looked at, and a version in a script or a Makefile counts only when declared.
+  a lockfile are not looked at, nor is the `# syntax=` line of a Dockerfile, and a version in a
+  script or a Makefile counts only when declared.
 - **Broken reference**, as in `list`.
 - **An exception** that has expired, or whose versions no longer differ.
 
@@ -76,7 +79,7 @@ What `check` reports, always with its file:
 | --------- | ------------------------------------------- |
 | 0         | Fine                                        |
 | 1         | Problems found                              |
-| 2         | Wrong usage, or an unreadable `sbomer.yaml` |
+| 2         | Wrong usage, an unreadable `sbomer.yaml`, or a command that cannot be done |
 
 ## Development
 

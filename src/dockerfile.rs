@@ -1,5 +1,6 @@
 //! The images a Dockerfile takes from outside, and where it writes the version of each.
 
+use crate::reference::BYTE_ORDER_MARK;
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -94,8 +95,9 @@ struct Instruction {
 /// The instructions, without the heredocs after them: a `FROM` inside a RUN or a heredoc is not one.
 fn instructions(text: &str) -> Vec<Instruction> {
     let mut found: Vec<Instruction> = Vec::new();
-    let mut lines = text.split_inclusive('\n');
-    let mut start = 0;
+    let without_mark = text.strip_prefix(BYTE_ORDER_MARK).unwrap_or(text);
+    let mut lines = without_mark.split_inclusive('\n');
+    let mut start = text.len() - without_mark.len();
     let mut continues = false;
     while let Some(line) = lines.next() {
         let written = line.trim();
