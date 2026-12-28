@@ -1,6 +1,7 @@
 //! `sbomer.yaml`: the components of a repository, each a list of references.
 
 use crate::dockerfile;
+use crate::document::Format;
 use indexmap::IndexMap;
 use regex::Regex;
 use serde::Deserialize;
@@ -40,7 +41,7 @@ pub enum Target {
 #[derive(Debug)]
 pub enum Field {
     /// Keys, from the document's root, in YAML, JSON or TOML.
-    Path(Vec<String>),
+    Path(Format, Vec<String>),
     /// An image of a Dockerfile, short or full.
     Image(String),
     /// A variable of a script or a Makefile.
@@ -71,7 +72,7 @@ impl fmt::Display for Reference {
 impl fmt::Display for Field {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Field::Path(keys) => formatter.write_str(&keys.join(".")),
+            Field::Path(_, keys) => formatter.write_str(&keys.join(".")),
             Field::Image(name) | Field::Variable(name) => formatter.write_str(name),
             Field::Expression(expression) => write!(formatter, "/{expression}/"),
         }
@@ -144,10 +145,10 @@ fn field(file: &str, field: &str) -> Result<Field, String> {
     if dockerfile::is_dockerfile(file) {
         return Ok(Field::Image(field.to_owned()));
     }
-    match Path::new(file).extension().and_then(|extension| extension.to_str()) {
-        Some("yaml" | "yml" | "json" | "toml") => Ok(Field::Path(field.split('.').map(str::to_owned).collect())),
-        _ => Ok(Field::Variable(field.to_owned())),
-    }
+    Ok(match Format::of(file) {
+        Some(format) => Field::Path(format, field.split('.').map(str::to_owned).collect()),
+        None => Field::Variable(field.to_owned()),
+    })
 }
 
 #[cfg(test)]

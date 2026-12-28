@@ -94,7 +94,7 @@ fn json_gives_the_same() {
     );
     assert_eq!(
         listing["components"][2]["versions"][1]["positions"],
-        json!([{"line": 2, "column": 14, "start": 23, "end": 28}])
+        json!([{"line": 2, "column": 14, "start": 23, "end": 28, "text": "4.5.6"}])
     );
 }
 
@@ -133,7 +133,7 @@ fn no_sbomer_yaml_a_wrong_one_and_wrong_usage_exit_with_2() {
     let empty = repository(&[]);
     let wrong = repository(&[("sbomer.yaml", "components:\n  a:\n    - b: c\n")]);
     for (output, reason) in [
-        (list(empty.path(), &[]), "sbomer.yaml: No such file"),
+        (list(empty.path(), &[]), "sbomer.yaml: the file does not exist"),
         (list(wrong.path(), &[]), "sbomer.yaml: line 3: `b: c` does not say where the version is"),
         (list(wrong.path(), &["--unknown"]), "--unknown"),
     ] {

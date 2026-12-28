@@ -34,10 +34,12 @@ depends on the file:
 
 A field may match several times while every match gives the same version. An image's variant does
 not count: `1.2.3-slim` is `1.2.3`. No match, several versions, or a file that does not exist is a
-broken reference.
+broken reference. So is a short image name that fits two images of the file, and a file that is a
+link out of the repository.
 
-An expression follows the syntax of Rust's [`regex`](https://docs.rs/regex/latest/regex/#syntax). In
-YAML, quote a reference that has a `:` or a `#` beside a space.
+A path is split at its dots, so a key with a dot in it needs an expression. An expression follows
+the syntax of Rust's [`regex`](https://docs.rs/regex/latest/regex/#syntax). In YAML, quote a
+reference that has a `:` or a `#` beside a space.
 
 ## Commands
 

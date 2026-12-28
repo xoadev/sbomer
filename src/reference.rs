@@ -4,8 +4,10 @@ use crate::config::{Field, Reference, Target};
 use crate::{dockerfile, document};
 use regex::Regex;
 use serde::Serialize;
+use std::io::ErrorKind;
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 /// A version as a file writes it, and each place where it does.
 #[derive(Debug, PartialEq, Eq)]
@@ -15,7 +17,7 @@ pub struct Version {
 }
 
 /// Where a version is written: enough to change it and leave the rest of the file as it is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Position {
     /// From 1, as `column`, which counts characters.
     pub line: usize,
@@ -23,6 +25,8 @@ pub struct Position {
     /// In bytes from the start of the file, as `end`.
     pub start: usize,
     pub end: usize,
+    /// What is written there: only a part of the version when an image takes that part from an `ARG`.
+    pub text: String,
 }
 
 impl Position {
@@ -34,6 +38,7 @@ impl Position {
             column: before[line_start..].chars().count() + 1,
             start: bytes.start,
             end: bytes.end,
+            text: text[bytes.clone()].to_owned(),
         }
     }
 }
@@ -41,17 +46,14 @@ impl Position {
 /// The versions a reference reads, none for a lockfile. More than one only for an image's variants (`1.2.3` and
 /// `1.2.3-slim`). An error says why the reference is broken.
 pub fn read(root: &Path, reference: &Reference) -> Result<Vec<Version>, String> {
-    let path = root.join(&reference.file);
-    if !path.exists() {
-        return Err("the file does not exist".to_owned());
-    }
+    let path = inside(root, &reference.file)?;
     let Target::Version { field, .. } = &reference.target else {
         return if path.is_file() { Ok(Vec::new()) } else { Err("it is not a file".to_owned()) };
     };
     let text = std::fs::read_to_string(&path).map_err(|error| format!("cannot read the file: {error}"))?;
     let found = match field {
-        Field::Path(keys) => {
-            let bytes = document::locate(&reference.file, &text, keys)?;
+        Field::Path(format, keys) => {
+            let bytes = document::locate(*format, &text, keys)?;
             vec![plain(&text, bytes)?]
         }
         Field::Image(name) => image(&text, name)?,
@@ -73,6 +75,18 @@ pub fn read(root: &Path, reference: &Reference) -> Result<Vec<Version>, String> 
     }
 }
 
+/// The path of a file, with its links followed, which must not lead out of the repository.
+pub fn inside(root: &Path, file: &str) -> Result<PathBuf, String> {
+    let resolve = |path: &Path| {
+        path.canonicalize().map_err(|error| match error.kind() {
+            ErrorKind::NotFound => "the file does not exist".to_owned(),
+            _ => format!("cannot read the file: {error}"),
+        })
+    };
+    let path = resolve(&root.join(file))?;
+    if path.starts_with(resolve(root)?) { Ok(path) } else { Err("it is a link out of the repository".to_owned()) }
+}
+
 type Found = (String, Range<usize>);
 
 fn grouped(text: &str, found: Vec<Found>) -> Vec<Version> {
@@ -80,6 +94,7 @@ fn grouped(text: &str, found: Vec<Found>) -> Vec<Version> {
     for (version, bytes) in found {
         let position = Position::new(text, &bytes);
         match versions.iter_mut().find(|known| known.text == version) {
+            Some(known) if known.positions.contains(&position) => {}
             Some(known) => known.positions.push(position),
             None => versions.push(Version { text: version, positions: vec![position] }),
         }
@@ -138,11 +153,17 @@ fn matches(text: &str, expression: &Regex) -> Vec<Found> {
     groups.map(|version| (version.as_str().to_owned(), version.range())).collect()
 }
 
-/// `1.2.3` for `1.2.3-slim@sha256:…`. A tag that is no number (`nonroot`) has no version but itself.
+static NUMBERED_TAG: LazyLock<Regex> = LazyLock::new(|| {
+    let pre_release = "alpha|beta|canary|ea|next|nightly|pre|preview|rc|snapshot";
+    let tag = format!(r"(?i)^(v?\d[^-@]*(?:-(?:{pre_release})[.\d]*)?)(?:[-@]|$)");
+    Regex::new(&tag).expect("a fixed expression")
+});
+
+/// `1.2.3` for `1.2.3-slim@sha256:…`, but `1.2.3-rc.1` is a version of its own. A tag that is no number (`nonroot`) has
+/// no version but itself.
 pub fn without_variant(image_version: &str) -> &str {
-    let tag = image_version.split('@').next().unwrap_or_default();
-    let is_number = tag.strip_prefix('v').unwrap_or(tag).starts_with(|first: char| first.is_ascii_digit());
-    if is_number { tag.split('-').next().unwrap_or_default() } else { image_version }
+    let tag = NUMBERED_TAG.captures(image_version).and_then(|tag| tag.get(1));
+    tag.map_or(image_version, |tag| tag.as_str())
 }
 
 #[cfg(test)]
@@ -163,9 +184,9 @@ mod tests {
         let versions = read_text(file, field, text).unwrap();
         assert_eq!(versions.len(), 1);
         assert_eq!(versions[0].text, version);
-        let position = versions[0].positions[0];
+        let position = &versions[0].positions[0];
         assert_eq!((position.line, position.column), (line, column));
-        assert_eq!(&text[position.start..position.end], version);
+        assert_eq!((&text[position.start..position.end], position.text.as_str()), (version, version));
     }
 
     #[test]
@@ -176,7 +197,19 @@ mod tests {
     }
 
     #[test]
+    fn a_yaml_value_with_an_anchor_an_alias_or_a_merge() {
+        let text =
+            "base: &base\n  flutter: &version 1.2.3\n  dart: 4.5.6\napp:\n  <<: *base\n  dart: 7.8.9\nweb: *version\n";
+        assert_reads("a.yaml", "base.flutter", text, "1.2.3", 2, 21);
+        assert_reads("a.yaml", "web", text, "1.2.3", 2, 21);
+        assert_reads("a.yaml", "app.flutter", text, "1.2.3", 2, 21);
+        assert_reads("a.yaml", "app.dart", text, "7.8.9", 6, 9);
+        assert_reads("a.yaml", "a", "a: &quoted '1.2.3'\n", "1.2.3", 1, 13);
+    }
+
+    #[test]
     fn a_path_in_json() {
+        assert_reads("a.JSON", "node", "{\"node\": \"1.2.3\"}", "1.2.3", 1, 11);
         assert_reads(
             "a.json",
             "engines.node",
@@ -219,6 +252,48 @@ mod tests {
         let versions = read_text("a.txt", r"/tool@(\S+)/", "tool@1.2.3\ntool@1.2.3\n").unwrap();
         assert_eq!(versions.len(), 1);
         assert_eq!(versions[0].positions.iter().map(|position| position.line).collect::<Vec<_>>(), [1, 2]);
+    }
+
+    #[test]
+    fn a_version_from_an_argument_says_what_is_written_there() {
+        let text = "ARG NODE=1.2.3\nFROM node:${NODE}-slim AS a\nFROM node:${NODE}-slim\n";
+        let versions = read_text("Dockerfile", "node", text).unwrap();
+        assert_eq!((versions.len(), versions[0].text.as_str()), (1, "1.2.3-slim"));
+        let written: Vec<_> = versions[0].positions.iter().map(|position| (position.line, &*position.text)).collect();
+        assert_eq!(written, [(1, "1.2.3")]);
+    }
+
+    #[test]
+    fn a_link_is_followed_only_inside_the_repository() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("a.txt"), "tool@1.2.3").unwrap();
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("b.txt"), "tool@4.5.6").unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.path().join("out")).unwrap();
+        std::os::unix::fs::symlink("b.txt", root.path().join("in.txt")).unwrap();
+        let read = |reference: &str| {
+            let config = config::parse(&format!("components:\n  one:\n    - {reference}\n")).unwrap();
+            super::read(root.path(), &config.components[0].references[0])
+        };
+        assert_eq!(read("tool: out/a.txt#/tool@(.*)/").unwrap_err(), "it is a link out of the repository");
+        assert_eq!(read("out/a.txt").unwrap_err(), "it is a link out of the repository");
+        assert_eq!(read("tool: in.txt#/tool@(.*)/").unwrap()[0].text, "4.5.6");
+    }
+
+    #[test]
+    fn a_variant_is_left_out_but_a_pre_release_is_not() {
+        for (tag, version) in [
+            ("1.2.3-slim", "1.2.3"),
+            ("v1.2.3-alpine3.20@sha256:ab", "v1.2.3"),
+            ("1.2.3-rc.1", "1.2.3-rc.1"),
+            ("1.2.3-rc1-slim", "1.2.3-rc1"),
+            ("1.2.3-beta-slim", "1.2.3-beta"),
+            ("nonroot@sha256:ab", "nonroot@sha256:ab"),
+            ("sha256:ab", "sha256:ab"),
+            ("", ""),
+        ] {
+            assert_eq!(without_variant(tag), version, "{tag}");
+        }
     }
 
     #[test]

@@ -6,28 +6,51 @@ use serde_json::value::RawValue;
 use std::fmt;
 use std::marker::PhantomData;
 use std::ops::Range;
+use std::path::Path;
+
+#[derive(Clone, Copy, Debug)]
+pub enum Format {
+    Yaml,
+    Json,
+    Toml,
+}
+
+impl Format {
+    pub fn of(file: &str) -> Option<Self> {
+        match Path::new(file).extension()?.to_str()?.to_ascii_lowercase().as_str() {
+            "yaml" | "yml" => Some(Format::Yaml),
+            "json" => Some(Format::Json),
+            "toml" => Some(Format::Toml),
+            _ => None,
+        }
+    }
+}
 
 /// The bytes of the value at `path`, as written: its quotes included, if it has them.
-pub fn locate(file: &str, text: &str, path: &[String]) -> Result<Range<usize>, String> {
-    if file.ends_with(".json") {
-        let mut document = serde_json::Deserializer::from_str(text);
-        let value: &RawValue = At::new(path).deserialize(&mut document).map_err(|error| error.to_string())?;
-        let start = value.get().as_ptr() as usize - text.as_ptr() as usize;
-        Ok(start..start + value.get().len())
-    } else if file.ends_with(".toml") {
-        let document = toml::Deserializer::parse(text).map_err(|error| error.message().to_owned())?;
-        let value: toml::Spanned<toml::Value> =
-            At::new(path).deserialize(document).map_err(|error| error.message().to_owned())?;
-        Ok(value.span())
-    } else {
-        let value: serde_saphyr::Spanned<String> =
-            serde_saphyr::with_deserializer_from_str(text, |document| At::new(path).deserialize(document))
-                .map_err(|error| error.without_snippet().to_string())?;
-        let span = value.defined.span();
-        let bytes = span.byte_offset().zip(span.byte_len()).ok_or("the value has no position")?;
-        let start = usize::try_from(bytes.0).map_err(|error| error.to_string())?;
-        let length = usize::try_from(bytes.1).map_err(|error| error.to_string())?;
-        Ok(start..start + length)
+pub fn locate(format: Format, text: &str, path: &[String]) -> Result<Range<usize>, String> {
+    match format {
+        Format::Json => {
+            let mut document = serde_json::Deserializer::from_str(text);
+            let value: &RawValue = At::new(path).deserialize(&mut document).map_err(|error| error.to_string())?;
+            let start = value.get().as_ptr() as usize - text.as_ptr() as usize;
+            Ok(start..start + value.get().len())
+        }
+        Format::Toml => {
+            let document = toml::Deserializer::parse(text).map_err(|error| error.message().to_owned())?;
+            let value: toml::Spanned<toml::Value> =
+                At::new(path).deserialize(document).map_err(|error| error.message().to_owned())?;
+            Ok(value.span())
+        }
+        Format::Yaml => {
+            let value: serde_saphyr::Spanned<String> =
+                serde_saphyr::with_deserializer_from_str(text, |document| At::new(path).deserialize(document))
+                    .map_err(|error| error.without_snippet().to_string())?;
+            let span = value.defined.span();
+            let bytes = span.byte_offset().zip(span.byte_len()).ok_or("the value has no position")?;
+            let start = usize::try_from(bytes.0).map_err(|error| error.to_string())?;
+            let length = usize::try_from(bytes.1).map_err(|error| error.to_string())?;
+            Ok(start..start + length)
+        }
     }
 }
 

@@ -6,11 +6,13 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::LazyLock;
 
-static ARG: LazyLock<Regex> = LazyLock::new(|| pattern(r#"(?i)^ARG\s+(\w+)=(?:"([^"]*)"|'([^']*)'|(\S*))"#));
+static ARG: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?i)^ARG\s"));
+static DEFAULT: LazyLock<Regex> = LazyLock::new(|| pattern(r#"\s(\w+)=(?:"([^"]*)"|'([^']*)'|(\S*))"#));
 static FROM: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?i)^FROM\s+(?:--\S+\s+)*(\S+)(?:\s+AS\s+(\S+))?"));
 static COPY_FROM: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?i)^(?:COPY|ADD)\s+(?:--\S+\s+)*?--from=(\S+)"));
 static MOUNT_FROM: LazyLock<Regex> = LazyLock::new(|| pattern(r"--mount=(?:\S*,)?from=([^\s,]+)"));
-static HEREDOC: LazyLock<Regex> = LazyLock::new(|| pattern(r#"<<-?["']?(\w+)["']?"#));
+/// A whole word: `<<<` is a string for the command, and the `<<` of `$((1<<2))` is inside a word.
+static HEREDOC: LazyLock<Regex> = LazyLock::new(|| pattern(r#"^\d*<<(-?)["']?([^<"']+)["']?$"#));
 static VARIABLE: LazyLock<Regex> = LazyLock::new(|| pattern(r"\$(?:(\w+)|\{(\w+)(?::?-([^}]*))?\})"));
 
 fn pattern(expression: &str) -> Regex {
@@ -41,10 +43,9 @@ pub fn images(text: &str) -> Vec<Image> {
     let mut arguments: HashMap<&str, Range<usize>> = HashMap::new();
     let mut stages: HashSet<String> = HashSet::new();
     let mut in_a_stage = false;
-    for bytes in instructions(text) {
-        let instruction = &text[bytes.clone()];
-        let in_text = |found: regex::Match<'_>| bytes.start + found.start()..bytes.start + found.end();
-        if let Some(from) = FROM.captures(instruction) {
+    for Instruction { start, text: instruction } in instructions(text) {
+        let in_text = |found: regex::Match<'_>| start + found.start()..start + found.end();
+        if let Some(from) = FROM.captures(&instruction) {
             in_a_stage = true;
             let reference =
                 Expanded::new(text, in_text(from.get(1).expect("FROM's group 1 always matches")), &arguments);
@@ -54,12 +55,14 @@ pub fn images(text: &str) -> Vec<Image> {
             if let Some(stage) = from.get(2) {
                 stages.insert(stage.as_str().to_lowercase());
             }
-        } else if let Some(argument) = ARG.captures(instruction).filter(|_| !in_a_stage) {
-            let name = argument.get(1).expect("ARG's group 1 always matches").as_str();
-            let default = argument.iter().skip(2).flatten().next().expect("one of ARG's values always matches");
-            arguments.insert(name, in_text(default));
+        } else if ARG.is_match(&instruction) {
+            for argument in DEFAULT.captures_iter(&instruction).filter(|_| !in_a_stage) {
+                let name = in_text(argument.get(1).expect("the name always matches"));
+                let default = argument.iter().skip(2).flatten().next().expect("one of the values always matches");
+                arguments.insert(&text[name], in_text(default));
+            }
         } else {
-            for copied in COPY_FROM.captures_iter(instruction).chain(MOUNT_FROM.captures_iter(instruction)) {
+            for copied in COPY_FROM.captures_iter(&instruction).chain(MOUNT_FROM.captures_iter(&instruction)) {
                 let source = copied.get(1).expect("the group always matches");
                 let is_stage = stages.contains(&source.as_str().to_lowercase())
                     || source.as_str().bytes().all(|byte| byte.is_ascii_digit());
@@ -72,30 +75,71 @@ pub fn images(text: &str) -> Vec<Image> {
     images
 }
 
-/// The bytes of each instruction, with the lines it continues on: a `FROM` inside a RUN or a heredoc is not one.
-fn instructions(text: &str) -> Vec<Range<usize>> {
-    let mut found: Vec<Range<usize>> = Vec::new();
-    let mut continues = false;
-    let mut heredoc: Option<&str> = None;
+struct Instruction {
+    start: usize,
+    /// As written, but with spaces for what only continues it on the next line, so that each byte keeps its place.
+    text: String,
+}
+
+/// The instructions, without the heredocs after them: a `FROM` inside a RUN or a heredoc is not one.
+fn instructions(text: &str) -> Vec<Instruction> {
+    let mut found: Vec<Instruction> = Vec::new();
+    let mut lines = text.split_inclusive('\n');
     let mut start = 0;
-    for line in text.split_inclusive('\n') {
-        let end = start + line.len();
-        let trimmed = line.trim();
-        if let Some(word) = heredoc {
-            if trimmed == word {
-                heredoc = None;
-            }
-        } else if !trimmed.is_empty() && !trimmed.starts_with('#') {
-            match found.last_mut().filter(|_| continues) {
-                Some(instruction) => instruction.end = end,
-                None => found.push(start + (line.len() - line.trim_start().len())..end),
-            }
-            continues = trimmed.ends_with('\\');
-            heredoc = HEREDOC.captures(line).and_then(|word| word.get(1)).map(|word| word.as_str());
+    let mut continues = false;
+    while let Some(line) = lines.next() {
+        let written = line.trim();
+        let is_blank = written.is_empty() || written.starts_with('#');
+        if !continues && !is_blank {
+            found.push(Instruction { start, text: String::new() });
         }
-        start = end;
+        if let Some(instruction) = found.last_mut().filter(|_| continues || !is_blank) {
+            let kept = if is_blank { "" } else { line.trim_end().trim_end_matches('\\') };
+            instruction.text += kept;
+            instruction.text += &" ".repeat(line.len() - kept.len());
+            continues = is_blank || written.ends_with('\\');
+            if !continues {
+                for heredoc in heredocs(&instruction.text) {
+                    start += skip_heredoc(&mut lines, &heredoc);
+                }
+            }
+        }
+        start += line.len();
+    }
+    for instruction in &mut found {
+        let indented = instruction.text.len() - instruction.text.trim_start().len();
+        instruction.start += indented;
+        instruction.text.drain(..indented);
     }
     found
+}
+
+struct Heredoc {
+    word: String,
+    indented: bool,
+}
+
+fn heredocs(instruction: &str) -> Vec<Heredoc> {
+    let takes_them = ["RUN", "COPY", "ADD"].iter().any(|name| {
+        instruction.split_whitespace().next().is_some_and(|instruction| instruction.eq_ignore_ascii_case(name))
+    });
+    let words = instruction.split_whitespace().filter(|_| takes_them).filter_map(|word| HEREDOC.captures(word));
+    words.map(|word| Heredoc { word: word[2].to_owned(), indented: !word[1].is_empty() }).collect()
+}
+
+/// Moves past a heredoc and says how many bytes it takes. One that never ends was not one.
+fn skip_heredoc(lines: &mut std::str::SplitInclusive<'_, char>, heredoc: &Heredoc) -> usize {
+    let mut ahead = lines.clone();
+    let mut length = 0;
+    while let Some(line) = ahead.next() {
+        length += line.len();
+        let line = line.trim_end_matches(['\r', '\n']);
+        if heredoc.word == if heredoc.indented { line.trim_start_matches('\t') } else { line } {
+            *lines = ahead;
+            return length;
+        }
+    }
+    0
 }
 
 /// An image's reference with its variables replaced, which remembers where each piece of it is written.
@@ -216,6 +260,25 @@ mod tests {
         let text =
             "FROM node:1.2.3\nRUN query \\\n  # why\n  FROM users\nRUN <<EOF\nFROM people\nEOF\nFROM deno:4.5.6\n";
         assert_eq!(found(text), [image("node", "1.2.3", "1.2.3"), image("deno", "4.5.6", "4.5.6")]);
+    }
+
+    #[test]
+    fn what_looks_like_a_heredoc_does_not_hide_the_next_images() {
+        for run in ["cat <<<\"word\"", "x=$((1<<2))", "echo \"a <<b c\"", "cat <<EOF > /a\nFROM users\nEOF"] {
+            assert_eq!(found(&format!("RUN {run}\nFROM node:1.2.3\n")), [image("node", "1.2.3", "1.2.3")], "{run}");
+        }
+        let two = "COPY <<-one <<'two' /a/\nFROM a\n\tone\nFROM b\ntwo\nFROM node:1.2.3\n";
+        assert_eq!(found(two), [image("node", "1.2.3", "1.2.3")]);
+    }
+
+    #[test]
+    fn an_instruction_can_continue_on_the_next_line() {
+        let text = "ARG A=4.5.6 \\\n  B=7.8.9\nFROM --platform=$BUILDPLATFORM \\\n  # why\n\n  node:1.2.3 \\ \n  AS build\n\
+                    COPY \\\n  --from=build /a /a\n  FROM deno:$A\nFROM bun:$B";
+        assert_eq!(
+            found(text),
+            [image("node", "1.2.3", "1.2.3"), image("deno", "4.5.6", "4.5.6"), image("bun", "7.8.9", "7.8.9")]
+        );
     }
 
     #[test]

@@ -79,7 +79,9 @@ fn run(command: &Command) -> Result<Outcome, String> {
 
 fn read_config(root: &Path) -> Result<config::Config, String> {
     let path = root.join(config::FILE);
-    let text = std::fs::read_to_string(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let text = reference::inside(root, config::FILE)
+        .and_then(|file| std::fs::read_to_string(file).map_err(|error| error.to_string()))
+        .map_err(|error| format!("{}: {error}", path.display()))?;
     config::parse(&text).map_err(|error| format!("{}: {error}", path.display()))
 }
 
