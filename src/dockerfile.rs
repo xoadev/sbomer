@@ -39,6 +39,24 @@ pub struct Image {
     pub ships: bool,
 }
 
+impl Image {
+    pub fn reference(&self) -> String {
+        let separator = match self.version.as_str() {
+            "" => "",
+            version if version.starts_with("sha256:") => "@",
+            _ => ":",
+        };
+        format!("{}{separator}{}", self.name, self.version)
+    }
+
+    /// The variable with no value that leaves unknown which image it is.
+    pub fn unknown_variable(&self) -> Option<&str> {
+        let part = [&self.name, &self.version].into_iter().find(|part| part.contains('$'))?;
+        let variable = VARIABLE.find(part).map(|variable| variable.as_str());
+        variable.or_else(|| part.find('$').map(|start| &part[start..]))
+    }
+}
+
 struct Stage {
     name: Option<String>,
     /// The stage it starts from, when it is not an image from outside.
@@ -59,7 +77,7 @@ pub fn named<'images>(images: &'images [Image], name: &str) -> Vec<&'images Imag
 /// with no default before the first FROM stays as it is written.
 pub fn images(text: &str) -> Vec<Image> {
     let mut images = Vec::new();
-    let mut arguments: HashMap<&str, Range<usize>> = HashMap::new();
+    let mut arguments: HashMap<&str, Expanded> = HashMap::new();
     let mut stages: Vec<Stage> = Vec::new();
     // The stage of each image that is copied into it or its base, and not only mounted for a RUN.
     let mut stage_of: Vec<Option<usize>> = Vec::new();
@@ -78,7 +96,8 @@ pub fn images(text: &str) -> Vec<Image> {
             for argument in DEFAULT.captures_iter(&instruction).filter(|_| stages.is_empty()) {
                 let name = in_text(argument.get(1).expect("the name always matches"));
                 let default = argument.iter().skip(2).flatten().next().expect("one of the values always matches");
-                arguments.insert(&text[name], in_text(default));
+                let default = Expanded::new(text, in_text(default), &arguments);
+                arguments.insert(&text[name], default);
             }
         } else {
             let copied = COPY_FROM.captures_iter(&instruction).map(|copied| (copied, stages.len().checked_sub(1)));
@@ -177,35 +196,53 @@ fn skip_heredoc(lines: &mut std::str::SplitInclusive<'_, char>, heredoc: &Heredo
 }
 
 /// An image's reference with its variables replaced, which remembers where each piece of it is written.
+#[derive(Clone)]
 struct Expanded {
     text: String,
-    pieces: Vec<(Range<usize>, Range<usize>)>,
+    pieces: Vec<Piece>,
+}
+
+#[derive(Clone)]
+struct Piece {
+    expanded: Range<usize>,
+    written: Range<usize>,
+    is_variable: bool,
 }
 
 impl Expanded {
-    fn new(text: &str, reference: Range<usize>, arguments: &HashMap<&str, Range<usize>>) -> Self {
+    fn new(text: &str, reference: Range<usize>, arguments: &HashMap<&str, Expanded>) -> Self {
         let mut expanded = Expanded { text: String::new(), pieces: Vec::new() };
-        let written = &text[reference.clone()];
-        let mut end = 0;
-        for variable in VARIABLE.captures_iter(written) {
-            let whole = variable.get(0).expect("group 0 always matches");
+        let mut end = reference.start;
+        for variable in VARIABLE.captures_iter(&text[reference.clone()]) {
+            let in_text = |found: regex::Match<'_>| reference.start + found.start()..reference.start + found.end();
+            let whole = in_text(variable.get(0).expect("group 0 always matches"));
             let name = variable.get(1).or(variable.get(2)).expect("a variable has a name").as_str();
-            let fallback =
-                || variable.get(3).map(|value| reference.start + value.start()..reference.start + value.end());
-            let value = arguments.get(name).filter(|value| !value.is_empty()).cloned().or_else(fallback);
-            let Some(value) = value else { continue };
-            expanded.push(text, reference.start + end..reference.start + whole.start());
-            expanded.push(text, value);
-            end = whole.end();
+            let argument = arguments.get(name).filter(|value| !value.text.is_empty());
+            if argument.is_none() && variable.get(3).is_none() {
+                continue;
+            }
+            expanded.push(text, end..whole.start, false);
+            if let Some(argument) = argument {
+                let start = expanded.text.len();
+                expanded.text += &argument.text;
+                expanded.pieces.extend(argument.pieces.iter().map(|piece| Piece {
+                    expanded: start + piece.expanded.start..start + piece.expanded.end,
+                    written: piece.written.clone(),
+                    is_variable: true,
+                }));
+            } else if let Some(fallback) = variable.get(3) {
+                expanded.push(text, in_text(fallback), true);
+            }
+            end = whole.end;
         }
-        expanded.push(text, reference.start + end..reference.end);
+        expanded.push(text, end..reference.end, false);
         expanded
     }
 
-    fn push(&mut self, text: &str, source: Range<usize>) {
+    fn push(&mut self, text: &str, written: Range<usize>, is_variable: bool) {
         let start = self.text.len();
-        self.text.push_str(&text[source.clone()]);
-        self.pieces.push((start..self.text.len(), source));
+        self.text.push_str(&text[written.clone()]);
+        self.pieces.push(Piece { expanded: start..self.text.len(), written, is_variable });
     }
 
     fn image(self) -> Image {
@@ -225,14 +262,13 @@ impl Expanded {
 
     /// Where a range of the expanded text is written: in the variable it takes something from, if there is one.
     fn source(&self, wanted: Range<usize>) -> Range<usize> {
-        let overlaps = |expanded: &Range<usize>| expanded.start < wanted.end && wanted.start < expanded.end;
-        let from_variable = self.pieces.iter().skip(1).step_by(2).find(|(expanded, _)| overlaps(expanded));
-        let literal = || self.pieces.iter().find(|(expanded, _)| overlaps(expanded));
+        let overlaps = |piece: &&Piece| piece.expanded.start < wanted.end && wanted.start < piece.expanded.end;
+        let from_variable = self.pieces.iter().filter(|piece| piece.is_variable).find(overlaps);
         let last = self.pieces.last().expect("a reference has at least one piece");
-        let (expanded, source) = from_variable.or_else(literal).unwrap_or(last);
-        let start = wanted.start.clamp(expanded.start, expanded.end) - expanded.start;
-        let end = wanted.end.clamp(expanded.start, expanded.end) - expanded.start;
-        source.start + start..source.start + end
+        let piece = from_variable.or_else(|| self.pieces.iter().find(overlaps)).unwrap_or(last);
+        let Range { start, end } = piece.expanded;
+        let offset = |place: usize| piece.written.start + place.clamp(start, end) - start;
+        offset(wanted.start)..offset(wanted.end)
     }
 }
 
@@ -287,6 +323,14 @@ mod tests {
                 image("b", "$UNSET", "$UNSET"),
             ]
         );
+    }
+
+    #[test]
+    fn an_argument_can_use_the_ones_before_it() {
+        let text = "ARG V=1.2.3\nARG V=$V\nARG BASE=node:${V}-slim\nARG LOST=a:$UNSET\nFROM $BASE\nFROM $LOST\n";
+        assert_eq!(found(text), [image("node", "1.2.3-slim", "1.2.3"), image("a", "$UNSET", "$UNSET")]);
+        let unknown: Vec<_> = images(text).iter().map(|image| image.unknown_variable().map(str::to_owned)).collect();
+        assert_eq!(unknown, [None, Some("$UNSET".to_owned())]);
     }
 
     #[test]

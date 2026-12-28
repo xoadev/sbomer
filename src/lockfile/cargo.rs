@@ -20,6 +20,7 @@ pub fn read(text: &str, packages: &mut Packages) -> Result<(), String> {
             name: package.name.to_string(),
             version: Some(package.version.to_string()),
             hashes: checksum.into_iter().map(|hex| Hash { algorithm: "SHA-256", hex }).collect(),
+            patches: BTreeSet::new(),
             direct: direct.contains(&purl),
             scope: Scope::Required,
             needs: needs.collect::<Result<_, _>>()?,

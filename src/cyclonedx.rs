@@ -4,20 +4,31 @@ use crate::VERSION;
 use crate::package::{Kind, Package, Packages, Relations, Scope};
 use jsonschema::Registry;
 use serde_json::{Value, json};
+use time::OffsetDateTime;
+use time::macros::format_description;
 
 const SCHEMA: &str = include_str!("../schema/bom-1.6.schema.json");
 /// What `SCHEMA` refers to.
 const SPDX_SCHEMA: &str = include_str!("../schema/spdx.schema.json");
 const JSF_SCHEMA: &str = include_str!("../schema/jsf-0.82.schema.json");
 
+/// What the SBOM is of, and when it is made.
+pub struct Product<'text> {
+    pub name: &'text str,
+    pub version: Option<&'text str>,
+    pub made: OffsetDateTime,
+}
+
 /// The document, once it is valid against CycloneDX's schema.
-pub fn write(component: &str, packages: &Packages) -> Result<String, String> {
-    let document = document(component, packages);
+pub fn write(product: &Product, packages: &Packages) -> Result<String, String> {
+    let document = document(product, packages);
     validate(&document)?;
     Ok(serde_json::to_string_pretty(&document).expect("the document is only text and numbers") + "\n")
 }
 
-fn document(component: &str, packages: &Packages) -> Value {
+fn document(product: &Product, packages: &Packages) -> Value {
+    let component = product.name;
+    let made = product.made.to_utc().format(format_description!("[year]-[month]-[day]T[hour]:[minute]:[second]Z"));
     let direct: Vec<_> = packages.iter().filter(|package| package.direct).map(|package| &package.purl).collect();
     let mut dependencies = vec![json!({ "ref": component, "dependsOn": direct })];
     // The specification takes what is not here as unknown, and what is here with nothing as needing nothing.
@@ -32,12 +43,16 @@ fn document(component: &str, packages: &Packages) -> Value {
         "specVersion": "1.6",
         "version": 1,
         "metadata": {
+            "timestamp": made.expect("a date has all that the format asks for"),
             "tools": { "components": [{ "type": "application", "name": "sbomer", "version": VERSION }] },
             "component": { "type": "application", "bom-ref": component, "name": component },
         },
         "components": packages.iter().map(self::component).collect::<Vec<_>>(),
         "dependencies": dependencies,
     });
+    if let Some(version) = product.version {
+        document["metadata"]["component"]["version"] = json!(version);
+    }
     if !incomplete.is_empty() {
         document["compositions"] = json!([{ "aggregate": "incomplete", "dependencies": incomplete }]);
     }
@@ -66,6 +81,19 @@ fn component(package: &Package) -> Value {
         let hashes = package.hashes.iter().map(|hash| json!({ "alg": hash.algorithm, "content": hash.hex }));
         component["hashes"] = hashes.collect();
     }
+    if !package.patches.is_empty() {
+        let mut published = component.clone();
+        for of_this_document in ["bom-ref", "scope"] {
+            published.as_object_mut().expect("it is an object").remove(of_this_document);
+        }
+        // They are of the published package, not of what the patches make of it.
+        component.as_object_mut().expect("it is an object").remove("hashes");
+        component["pedigree"] = json!({
+            "ancestors": [published],
+            "patches": package.patches.iter().map(|_| json!({ "type": "unofficial" })).collect::<Vec<_>>(),
+            "notes": package.patches.iter().map(String::as_str).collect::<Vec<_>>().join("\n"),
+        });
+    }
     component
 }
 
@@ -93,7 +121,10 @@ mod tests {
 
     #[test]
     fn a_document_that_breaks_the_schema_is_not_valid() {
-        let sound = document("server", &Packages::default());
+        let sound = document(
+            &Product { name: "server", version: None, made: OffsetDateTime::UNIX_EPOCH },
+            &Packages::default(),
+        );
         assert_eq!(validate(&sound), Ok(()));
         for (field, value) in [
             ("specVersion", json!(1.6)),

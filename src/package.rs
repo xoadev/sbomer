@@ -40,7 +40,10 @@ pub struct Package {
     pub kind: Kind,
     pub name: String,
     pub version: Option<String>,
+    /// Of the package as it is published, even when it is patched.
     pub hashes: BTreeSet<Hash>,
+    /// What says which patches the repository applies to it.
+    pub patches: BTreeSet<String>,
     /// The component asks for it itself, not only through another package.
     pub direct: bool,
     pub scope: Scope,
@@ -67,6 +70,7 @@ impl Packages {
         known.direct |= package.direct;
         known.scope = known.scope.max(package.scope);
         known.hashes.extend(package.hashes);
+        known.patches.extend(package.patches);
         known.needs.extend(package.needs);
         known.relations = match (known.relations, package.relations) {
             (same, other) if same == other => same,
@@ -110,6 +114,7 @@ mod tests {
             name: "a".to_owned(),
             version: None,
             hashes: BTreeSet::new(),
+            patches: BTreeSet::new(),
             direct,
             scope,
             needs: BTreeSet::from([needed.to_owned()]),

@@ -160,11 +160,13 @@ impl Lockfile {
         let invalid = || format!("`{snapshot}` is not the name and version of a package");
         let at = snapshot.get(1..).and_then(|rest| rest.find('@')).ok_or_else(invalid)? + 1;
         let (name, address) = (&snapshot[..at], &snapshot[at + 1..]);
-        let address = address.split('(').next().unwrap_or_default();
+        let (address, suffixes) = address.split_at(address.find('(').unwrap_or(address.len()));
+        let patch = suffixes.split(['(', ')']).find_map(|suffix| suffix.strip_prefix("patch_hash="));
         let key = format!("{name}@{address}");
         let locked = self.packages.get(&key).ok_or_else(|| format!("`{key}` is not in `packages`"))?;
         let is_version = !address.contains([':', '/']);
-        let version = locked.version.as_deref().or(is_version.then_some(address));
+        let version = locked.version.as_deref();
+        let version = version.or(if is_version { Some(address) } else { locked.resolution.commit.as_deref() });
         Ok(Package {
             purl: if address.starts_with("runtime:") {
                 package::purl("generic", name, version, &[])?
@@ -177,6 +179,7 @@ impl Lockfile {
             name: name.to_owned(),
             version: version.map(str::to_owned),
             hashes: locked.resolution.hashes().map_err(|error| format!("`{key}`: {error}"))?,
+            patches: patch.map(|hash| format!("Patched by pnpm, with the patch of hash {hash}")).into_iter().collect(),
             direct: false,
             scope: Scope::Required,
             needs: BTreeSet::new(),
@@ -320,6 +323,34 @@ snapshots:
         assert_eq!(named("ships").relations, Relations::Complete);
         assert_eq!(named("only-dev").relations, Relations::Partial);
         assert!(!packages.direct_is_partial);
+    }
+
+    #[test]
+    fn a_patched_package_keeps_the_hash_of_its_patch() {
+        let text = LOCKFILE.replace("2.0.0}", "2.0.0(patch_hash=ab)(peer@3.0.0)}");
+        let text = text.replace(
+            "  only-dev@2.0.0:\n    dependencies",
+            "  only-dev@2.0.0(patch_hash=ab)(peer@3.0.0):\n    dependencies",
+        );
+        let packages = read(&text).unwrap();
+        let patched: Vec<_> = packages.iter().filter(|package| !package.patches.is_empty()).collect();
+        assert_eq!((patched.len(), patched[0].purl.as_str()), (1, "pkg:npm/only-dev@2.0.0"));
+        assert!(patched[0].patches.iter().all(|patch| patch.ends_with("hash ab")));
+    }
+
+    #[test]
+    fn a_package_from_git_has_its_version_or_else_its_commit() {
+        let git = "resolution: {commit: 0123abc, repo: 'https://git.example/b.git', type: git}";
+        let text = LOCKFILE.replace("resolution: {tarball: https://git.example/b.tgz}", git);
+        let read = |text: &str| {
+            let packages = super::tests::read(text).unwrap();
+            let package = packages.iter().find(|package| package.name == "from-git").unwrap();
+            (package.version.clone().unwrap(), package.purl.clone())
+        };
+        let origin = "?vcs_url=git%2Bhttps:%2F%2Fgit.example%2Fb.git%400123abc";
+        assert_eq!(read(&text), ("6.0.0".to_owned(), format!("pkg:npm/from-git@6.0.0{origin}")));
+        let text = text.replace("    version: 6.0.0\n", "");
+        assert_eq!(read(&text), ("0123abc".to_owned(), format!("pkg:npm/from-git@0123abc{origin}")));
     }
 
     #[test]

@@ -10,6 +10,7 @@ mod problem;
 mod reference;
 mod sbom;
 
+use clap::builder::NonEmptyStringValueParser;
 use clap::{Args, Parser, Subcommand};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -50,6 +51,9 @@ enum Command {
         /// The repository to read
         #[arg(long, default_value = ".")]
         root: PathBuf,
+        /// The version of the component itself, for the SBOM to say it
+        #[arg(long, value_name = "VERSION", value_parser = NonEmptyStringValueParser::new())]
+        component_version: Option<String>,
     },
 }
 
@@ -97,7 +101,9 @@ fn run(command: &Command) -> Result<Outcome, String> {
             let config = read_config(&common.root)?;
             check::run(&common.root, &config, common.json)
         }
-        Command::Sbom { component, root } => sbom::run(root, &read_config(root)?, component),
+        Command::Sbom { component, root, component_version } => {
+            sbom::run(root, &read_config(root)?, component, component_version.as_deref())
+        }
     }
 }
 

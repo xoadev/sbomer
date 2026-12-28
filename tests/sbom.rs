@@ -3,7 +3,7 @@ mod common;
 use common::{repository, sbomer, text};
 use serde_json::{Value, json};
 use std::path::Path;
-use std::process::Output;
+use std::process::{Command, Output};
 
 const PNPM_LOCK: &str = "lockfileVersion: '9.0'
 importers:
@@ -81,6 +81,72 @@ fn a_component_has_its_packages_its_named_versions_and_its_images() {
     let unknown: Vec<_> =
         components.iter().filter(|component| component[0] != "library").map(|component| &component[1]).collect();
     assert_eq!(document["compositions"], json!([{"aggregate": "incomplete", "dependencies": unknown}]));
+}
+
+#[test]
+fn an_image_or_a_version_that_a_variable_leaves_unknown_fails() {
+    let config = "components:\n  server:\n    - tool: Dockerfile#/tool@(\\S+)/\n";
+    for (dockerfile, variable) in [
+        (
+            "ARG UNSET\nFROM b:$UNSET\nRUN tool@1.2.3\n",
+            "Dockerfile: which image `b:$UNSET` is cannot be known: `$UNSET`",
+        ),
+        ("FROM b:1.2.3\nCOPY --from=${IMAGE} / /\nRUN tool@1.2.3\n", "Dockerfile: which image `${IMAGE}` is"),
+        ("FROM b:1.2.3\nRUN tool@$TOOL\n", "Dockerfile: `tool` is `$TOOL`, a variable"),
+    ] {
+        let root = repository(&[("sbomer.yaml", config), ("Dockerfile", dockerfile)]);
+        assert_fails(&sbom(root.path(), "server"), 1, variable);
+    }
+}
+
+#[test]
+fn a_patched_package_is_not_the_published_one() {
+    let lockfile = PNPM_LOCK
+        .replace("version: 1.0.0}", "version: 1.0.0(patch_hash=ab)}")
+        .replace("  ships@1.0.0: {}", "  ships@1.0.0(patch_hash=ab): {}")
+        .replace("{ships: 1.0.0}", "{ships: 1.0.0(patch_hash=ab)}");
+    let root =
+        repository(&[("sbomer.yaml", "components:\n  a:\n    - pnpm-lock.yaml\n"), ("pnpm-lock.yaml", &lockfile)]);
+    let output = sbom(root.path(), "a");
+    let document: Value = serde_json::from_slice(&output.stdout).expect(text(&output.stderr));
+    let ships = &document["components"][1];
+    assert_eq!((&ships["purl"], &ships["hashes"]), (&json!("pkg:npm/ships@1.0.0"), &Value::Null));
+    let published = json!({
+        "type": "library", "name": "ships", "version": "1.0.0", "purl": "pkg:npm/ships@1.0.0",
+        "hashes": [{"alg": "SHA-256", "content": ONES}],
+    });
+    assert_eq!(
+        ships["pedigree"],
+        json!({
+            "ancestors": [published],
+            "patches": [{"type": "unofficial"}],
+            "notes": "Patched by pnpm, with the patch of hash ab",
+        })
+    );
+    assert_eq!(document["components"][0]["pedigree"], Value::Null);
+}
+
+#[test]
+fn the_sbom_says_the_version_of_the_component_and_when_it_was_made() {
+    let root =
+        repository(&[("sbomer.yaml", "components:\n  a:\n    - pnpm-lock.yaml\n"), ("pnpm-lock.yaml", PNPM_LOCK)]);
+    let run = |epoch: Option<&str>, arguments: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_sbomer"));
+        command.args(["sbom", "a", "--root"]).arg(root.path()).args(arguments).env_remove("SOURCE_DATE_EPOCH");
+        command.envs(epoch.map(|epoch| ("SOURCE_DATE_EPOCH", epoch))).output().unwrap()
+    };
+    let metadata = |output: Output| serde_json::from_slice::<Value>(&output.stdout).unwrap()["metadata"].clone();
+
+    let fixed = metadata(run(Some("86400"), &["--component-version", "1.2.3"]));
+    assert_eq!(
+        (&fixed["timestamp"], &fixed["component"]["version"]),
+        (&json!("1970-01-02T00:00:00Z"), &json!("1.2.3"))
+    );
+    let now = metadata(run(None, &[]));
+    assert!(now["timestamp"].as_str().unwrap() > "2026", "{now}");
+    assert_eq!(now["component"]["version"], Value::Null);
+    assert_fails(&run(Some("today"), &[]), 2, "SOURCE_DATE_EPOCH is `today`");
+    assert_fails(&run(None, &["--component-version", ""]), 2, "--component-version");
 }
 
 #[test]

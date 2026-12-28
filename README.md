@@ -9,13 +9,13 @@ is one static binary, with no service, no token and no network.
 
 ## Install
 
-Each [release](https://github.com/xoadev/sbomer/releases) has a binary for Linux on x86-64 and on
-arm64. With [`gh`](https://cli.github.com):
+Each [release](https://github.com/xoadev/sbomer/releases) has a binary for Linux on `x86_64` and on
+`aarch64`, as `uname -m` names them. With [`gh`](https://cli.github.com):
 
 ```sh
 gh release download --repo xoadev/sbomer --pattern "sbomer-*-linux-$(uname -m)" --output sbomer
 gh attestation verify sbomer --repo xoadev/sbomer
-install -m 0755 sbomer ~/.local/bin/sbomer
+install -D -m 0755 sbomer ~/.local/bin/sbomer
 ```
 
 ## `sbomer.yaml`
@@ -75,7 +75,7 @@ exceptions:
 ```sh
 sbomer list
 sbomer check
-sbomer sbom server > server.cdx.json
+sbomer sbom server --component-version X.Y.Z > server.cdx.json
 ```
 
 What `check` reports, always with its file:
@@ -101,9 +101,15 @@ What `check` reports, always with its file:
   what that stage copies from an image, `excluded` the others.
 
 What is only for development is `excluded` where the lockfile tells it apart: pnpm's does, and
-Cargo's does not. `compositions` lists what has relations that no file says. The SBOM is checked
-against CycloneDX's schema before it is written, and carries no licenses, which lockfiles do not
-have, and no date, so the same files always give the same SBOM.
+Cargo's does not. Every importer of a pnpm workspace counts as shipped, and only its
+`devDependencies` are `excluded`. A pnpm package with a patch says so in its `pedigree`.
+`compositions` lists what has relations that no file says. The SBOM is checked against CycloneDX's
+schema before it is written, and carries no licenses, which lockfiles do not have. An image or a
+version that depends on a variable with no value makes the command fail.
+
+`--component-version` says the version of the component itself. The SBOM has the time it was made,
+or the one in [`SOURCE_DATE_EPOCH`](https://reproducible-builds.org/specs/source-date-epoch/), with
+which the same files give the same SBOM.
 
 ### Options
 

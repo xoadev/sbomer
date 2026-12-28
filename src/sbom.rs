@@ -1,4 +1,5 @@
 use crate::config::{Component, Config, FILE, Field, Target};
+use crate::cyclonedx::Product;
 use crate::dockerfile::{self, Image};
 use crate::package::{self, Hash, Kind, Package, Packages, Relations, Scope};
 use crate::problem::Problem;
@@ -6,6 +7,7 @@ use crate::reference::{self, Version};
 use crate::{Outcome, cyclonedx, lockfile};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use time::OffsetDateTime;
 
 /// Names of what builds or tests a component and does not ship in it. Any other name is taken as shipping.
 const TOOLS: [&str; 24] = [
@@ -35,17 +37,27 @@ const TOOLS: [&str; 24] = [
     "yarn",
 ];
 
-pub fn run(root: &Path, config: &Config, name: &str) -> Result<Outcome, String> {
+pub fn run(root: &Path, config: &Config, name: &str, version: Option<&str>) -> Result<Outcome, String> {
+    let made = made(std::env::var("SOURCE_DATE_EPOCH").ok().as_deref())?;
     let component = config.components.iter().find(|component| component.name == name).ok_or_else(|| {
         let names: Vec<_> = config.components.iter().map(|component| component.name.as_str()).collect();
         format!("{FILE} has no component `{name}`, only {}", names.join(", "))
     })?;
-    let written = packages(root, component)
-        .and_then(|packages| cyclonedx::write(name, &packages).map_err(|error| format!("sbomer: {error}\n")));
+    let written = packages(root, component).and_then(|packages| {
+        cyclonedx::write(&Product { name, version, made }, &packages).map_err(|error| format!("sbomer: {error}\n"))
+    });
     Ok(match written {
         Ok(stdout) => Outcome { stdout, stderr: String::new(), problems: false },
         Err(stderr) => Outcome { stdout: String::new(), stderr, problems: true },
     })
+}
+
+/// When the SBOM is made: now, unless `SOURCE_DATE_EPOCH` says it, so that the same files can give the same SBOM.
+/// See <https://reproducible-builds.org/specs/source-date-epoch/>.
+fn made(source_date_epoch: Option<&str>) -> Result<OffsetDateTime, String> {
+    let Some(seconds) = source_date_epoch else { return Ok(OffsetDateTime::now_utc()) };
+    let time = seconds.parse().ok().and_then(|seconds| OffsetDateTime::from_unix_timestamp(seconds).ok());
+    time.ok_or_else(|| format!("SOURCE_DATE_EPOCH is `{seconds}`, and not the seconds since 1970"))
 }
 
 /// Everything a component names. An error is the lines that say all that is wrong.
@@ -91,6 +103,9 @@ fn reads(versions: &[Version], image: &Image) -> bool {
 
 fn add_named(name: &str, versions: &[Version], packages: &mut Packages) -> Result<(), String> {
     for version in versions {
+        if version.text.contains('$') {
+            return Err(format!("`{name}` is `{}`, a variable and not a version", version.text));
+        }
         let text = Some(version.text.as_str()).filter(|text| !text.is_empty());
         packages.add(Package {
             purl: package::purl("generic", name, text, &[])?,
@@ -98,6 +113,7 @@ fn add_named(name: &str, versions: &[Version], packages: &mut Packages) -> Resul
             name: name.to_owned(),
             version: text.map(str::to_owned),
             hashes: BTreeSet::new(),
+            patches: BTreeSet::new(),
             direct: true,
             scope: if TOOLS.contains(&name) { Scope::Excluded } else { Scope::Required },
             needs: BTreeSet::new(),
@@ -108,6 +124,12 @@ fn add_named(name: &str, versions: &[Version], packages: &mut Packages) -> Resul
 }
 
 fn add_image(image: &Image, packages: &mut Packages) -> Result<(), String> {
+    if let Some(variable) = image.unknown_variable() {
+        return Err(format!(
+            "which image `{}` is cannot be known: `{variable}` has no value in the file",
+            image.reference()
+        ));
+    }
     let (tag, digest) = match image.version.split_once('@') {
         Some((tag, digest)) => (Some(tag), Some(digest)),
         None if image.version.starts_with("sha256:") => (None, Some(image.version.as_str())),
@@ -120,6 +142,7 @@ fn add_image(image: &Image, packages: &mut Packages) -> Result<(), String> {
         name: image.name.clone(),
         version: tag.or(digest).map(str::to_owned),
         hashes: hash.map(|hex| Hash { algorithm: "SHA-256", hex: hex.to_owned() }).into_iter().collect(),
+        patches: BTreeSet::new(),
         direct: true,
         scope: if image.ships { Scope::Required } else { Scope::Excluded },
         needs: BTreeSet::new(),
