@@ -1,5 +1,6 @@
 //! Proposes a `sbomer.yaml`: what `check` would call undeclared, with the field where each version is.
 
+use crate::address::Address;
 use crate::config::{self, Component, Config, FILE, Reference, Target};
 use crate::problem::{Kind, Problem};
 use crate::reference::{self, Version};
@@ -113,10 +114,11 @@ fn component_names(repository: &str, directories: &[&str]) -> Vec<String> {
 fn repository_name(root: &Path) -> String {
     let is_whole = tracked::git(root, &["rev-parse", "--show-prefix"]).is_ok_and(|prefix| prefix.trim().is_empty());
     let origin = tracked::git(root, &["config", "--get", "remote.origin.url"]).ok().filter(|_| is_whole);
-    let origin = origin.as_deref().map(|url| url.trim().trim_end_matches('/').trim_end_matches(".git"));
-    let origin = origin.and_then(|url| url.rsplit(['/', ':']).next()).filter(|name| !name.is_empty());
+    let origin = origin.and_then(|url| Address::new(url.trim()).ok());
+    let path = origin.as_ref().and_then(Address::path).map(|path| path.trim_end_matches(".git"));
+    let name = path.map(tracked::name).filter(|name| !name.is_empty());
     let directory = || Some(root.canonicalize().ok()?.file_name()?.to_string_lossy().into_owned());
-    origin.map(str::to_owned).or_else(directory).unwrap_or_else(|| "root".to_owned())
+    name.map(str::to_owned).or_else(directory).unwrap_or_else(|| "root".to_owned())
 }
 
 /// The last parts that several images share, and are no known tool.
@@ -343,11 +345,13 @@ fn yaml(config: &Config) -> String {
     text
 }
 
-/// A YAML string, with quotes only when it needs them.
+/// A YAML string, with quotes when any reader of YAML could take it for something else: a number, a date or a boolean.
 fn scalar(value: &str) -> String {
     static PLAIN: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^[A-Za-z0-9_./][A-Za-z0-9_./@+$^?*|=(){}\[\]\\#:-]*$").expect("a fixed expression")
+        Regex::new(r"^(?:[A-Za-z_/]|\.[^0-9])[A-Za-z0-9_./@+$^?*|=(){}\[\]\\#:-]*$").expect("a fixed expression")
     });
-    let is_plain = PLAIN.is_match(value) && !value.ends_with(':') && !value.eq_ignore_ascii_case("null");
+    const RESERVED: [&str; 11] = ["null", "true", "false", "yes", "no", "on", "off", "y", "n", ".inf", ".nan"];
+    let is_reserved = RESERVED.contains(&value.to_ascii_lowercase().as_str());
+    let is_plain = PLAIN.is_match(value) && !value.ends_with(':') && !is_reserved;
     if is_plain { value.to_owned() } else { format!("'{}'", value.replace('\'', "''")) }
 }

@@ -43,14 +43,14 @@ fn hashes(package: &Package) -> BTreeSet<Hash> {
 fn identity(package: &Package) -> Result<Identity, String> {
     let origin = match &package.source {
         // As cargo-cyclonedx writes them: without it, they would pass for the crates.io package of the same name.
-        None => Origin::Download(Address::new(LOCAL)),
+        None => Origin::Download(Address::new(LOCAL)?),
         Some(source) if source.is_default_registry() => Origin::Usual,
         Some(source) if source.is_git() => Origin::Git {
-            address: Address::new(source.url().as_str()),
+            address: Address::new(source.url().as_str())?,
             commit: source.precise().unwrap_or("HEAD"),
             path: None,
         },
-        Some(source) => Origin::Registry(Address::new(source.url().as_str())),
+        Some(source) => Origin::Registry(Address::new(source.url().as_str())?),
     };
     Identity::new("cargo", package.name.as_str(), Some(&package.version.to_string()), &origin, &hashes(package))
 }

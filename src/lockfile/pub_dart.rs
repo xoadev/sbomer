@@ -77,14 +77,14 @@ impl Locked {
         let origin = match (self.source.as_str(), &self.description) {
             ("hosted", Description::From(Source { url: Some(url), .. })) => {
                 let is_default = DEFAULT_REGISTRIES.contains(&url.trim_end_matches('/'));
-                if is_default { Origin::Usual } else { Origin::Registry(Address::new(url)) }
+                if is_default { Origin::Usual } else { Origin::Registry(Address::new(url)?) }
             }
             ("git", Description::From(Source { url: Some(url), resolved_ref: Some(commit), path, .. })) => {
                 let path = path.as_deref().filter(|path| *path != ".");
-                Origin::Git { address: Address::new(url), commit, path }
+                Origin::Git { address: Address::new(url)?, commit, path }
             }
             ("path", Description::From(Source { path: Some(path), .. })) => {
-                Origin::Download(Address::new(&format!("file:{path}")))
+                Origin::Download(Address::new(&format!("file:{path}"))?)
             }
             ("sdk", Description::Sdk(sdk)) => {
                 if self.version == NO_VERSION {

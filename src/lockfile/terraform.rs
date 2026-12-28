@@ -32,7 +32,7 @@ pub fn read(text: &str, packages: &mut Packages) -> Result<(), String> {
         } else if line == "}" {
             let (registry, path, version) = open.take().ok_or_else(unknown)?;
             let version = version.ok_or_else(|| format!("the provider {registry}/{path} has no version"))?;
-            let origin = Origin::Registry(Address::new(registry));
+            let origin = Origin::Registry(Address::new(registry)?);
             let purl = Identity::new("generic", path, Some(version), &origin, &BTreeSet::new())?;
             let name = format!("{registry}/{path}");
             packages.add(Package { direct: true, ..Package::new(purl, Kind::Program, &name, Some(version)) })?;

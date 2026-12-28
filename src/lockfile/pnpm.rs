@@ -1,7 +1,7 @@
 //! `pnpm-lock.yaml`, version 9. No package says whether it is only for development: the importers do, and what they
 //! ask for is followed from them.
 
-use crate::address::Address;
+use crate::address::{self, Address};
 use crate::package::{Hash, Identity, Kind, Origin, Package, Packages, Relations, Scope};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
@@ -138,7 +138,7 @@ impl Lockfile {
         let found = found.or_else(|| self.snapshots.get_key_value(version));
         found
             .map(|(key, _)| key.as_str())
-            .ok_or_else(|| format!("`{name}` {version} is asked for and not in `snapshots`"))
+            .ok_or_else(|| format!("`{name}` {} is asked for and not in `snapshots`", address::key(version)))
     }
 
     fn reachable<'lockfile>(
@@ -156,23 +156,26 @@ impl Lockfile {
 
     /// The package of a snapshot, before what the importers say of it.
     fn package(&self, snapshot: &str) -> Result<Package, String> {
-        let invalid = || format!("`{snapshot}` is not the name and version of a package");
+        let invalid = || format!("`{}` is not the name and version of a package", address::key(snapshot));
         let at = snapshot.get(1..).and_then(|rest| rest.find('@')).ok_or_else(invalid)? + 1;
         let (name, address) = (&snapshot[..at], &snapshot[at + 1..]);
         let (address, suffixes) = address.split_at(address.find('(').unwrap_or(address.len()));
         let patch = patch_hash(suffixes);
         let key = format!("{name}@{address}");
-        let locked = self.packages.get(&key).ok_or_else(|| format!("`{key}` is not in `packages`"))?;
+        let locked = self.packages.get(&key).ok_or_else(|| format!("`{}` is not in `packages`", address::key(&key)))?;
         let is_version = !address.contains([':', '/']);
         let version = locked.version.as_deref();
         let version = version.or(if is_version { Some(address) } else { locked.resolution.commit.as_deref() });
         let hashes = match &locked.resolution.integrity {
-            Some(integrity) => Hash::from_integrity(integrity).map_err(|error| format!("`{key}`: {error}"))?,
+            Some(integrity) => {
+                Hash::from_integrity(integrity).map_err(|error| format!("`{}`: {error}", address::key(&key)))?
+            }
             None => BTreeSet::new(),
         };
         let kind = if address.starts_with("runtime:") { "generic" } else { "npm" };
-        let origin = if is_version || kind == "generic" { Origin::Usual } else { locked.resolution.origin() };
-        let identity = Identity::new(kind, name, version, &origin, &hashes)?;
+        let origin = if is_version || kind == "generic" { Ok(Origin::Usual) } else { locked.resolution.origin() };
+        let identity = origin.and_then(|origin| Identity::new(kind, name, version, &origin, &hashes));
+        let identity = identity.map_err(|error| format!("`{}`: {error}", address::key(&key)))?;
         Ok(Package {
             hashes,
             patches: patch.map(|hash| format!("Patched by pnpm, with the patch of hash {hash}")).into_iter().collect(),
@@ -211,13 +214,13 @@ fn joined(directory: &str, path: &str) -> String {
 
 impl Resolution {
     /// Where a package that is not from the registry comes from.
-    fn origin(&self) -> Origin<'_> {
+    fn origin(&self) -> Result<Origin<'_>, String> {
         if let (Some(repo), Some(commit)) = (&self.repo, &self.commit) {
-            return Origin::Git { address: Address::new(repo), commit, path: None };
+            return Ok(Origin::Git { address: Address::new(repo)?, commit, path: None });
         }
         let directory = self.directory.as_ref().map(|directory| format!("file:{directory}"));
-        let address = self.tarball.clone().or(directory);
-        address.map_or(Origin::Usual, |address| Origin::Download(Address::new(&address)))
+        let Some(address) = self.tarball.clone().or(directory) else { return Ok(Origin::Usual) };
+        Ok(Origin::Download(Address::new(&address)?))
     }
 }
 

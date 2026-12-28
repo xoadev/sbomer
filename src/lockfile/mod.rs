@@ -17,7 +17,7 @@ pub fn read(
     named: &HashMap<String, String>,
     packages: &mut Packages,
 ) -> Result<Option<&'static str>, String> {
-    read_as_written(file, text, named, packages).map_err(|error| address::redacted(&error))
+    read_as_written(file, text, named, packages).map_err(address::message)
 }
 
 fn read_as_written(

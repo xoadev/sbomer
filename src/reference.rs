@@ -1,7 +1,7 @@
 //! Reads the version a reference points at.
 
 use crate::config::{Field, Reference, Target};
-use crate::{dockerfile, document};
+use crate::{address, dockerfile, document};
 use regex::Regex;
 use serde::Serialize;
 use std::io::ErrorKind;
@@ -27,7 +27,7 @@ pub struct Position {
     /// In bytes from the start of the file, as `end`.
     pub start: usize,
     pub end: usize,
-    /// What is written there: only a part of the version when an image takes that part from an `ARG`.
+    /// What is written there, but for the secrets of an address: only a part of the version when an image takes that part from an `ARG`.
     pub text: String,
 }
 
@@ -50,6 +50,9 @@ impl Position {
     }
 }
 
+/// A version, and the bytes where it is.
+type Found = (String, Range<usize>);
+
 /// The versions a reference reads, none for a lockfile. More than one only for an image's variants (`1.2.3` and
 /// `1.2.3-slim`). An error says why the reference is broken.
 pub fn read(root: &Path, reference: &Reference) -> Result<Vec<Version>, String> {
@@ -67,7 +70,7 @@ pub fn read(root: &Path, reference: &Reference) -> Result<Vec<Version>, String> 
         Field::Variable(name) => variable(&text, name)?,
         Field::Expression(expression) => matches(&text, expression),
     };
-    let versions = grouped(&text, found);
+    let versions = grouped(&text, found)?;
     let is_image = matches!(field, Field::Image(_));
     let all_same = versions.iter().enumerate().all(|(index, version)| {
         // `grouped` leaves no two with the same text.
@@ -100,19 +103,19 @@ pub fn read_file(root: &Path, file: &str) -> Result<String, String> {
     std::fs::read_to_string(inside(root, file)?).map_err(|error| format!("cannot read the file: {error}"))
 }
 
-type Found = (String, Range<usize>);
-
-fn grouped(text: &str, found: Vec<Found>) -> Vec<Version> {
+fn grouped(text: &str, found: Vec<Found>) -> Result<Vec<Version>, String> {
     let mut versions: Vec<Version> = Vec::new();
     for (version, bytes) in found {
-        let position = Position::new(text, &bytes);
+        let version = address::version(&version)?;
+        let mut position = Position::new(text, &bytes);
+        position.text = address::version(&position.text)?;
         match versions.iter_mut().find(|known| known.text == version) {
             Some(known) if known.positions.contains(&position) => {}
             Some(known) => known.positions.push(position),
             None => versions.push(Version { text: version, positions: vec![position] }),
         }
     }
-    versions
+    Ok(versions)
 }
 
 /// The bytes of a value without its quotes, if it has them.
@@ -124,11 +127,10 @@ pub fn unquoted(text: &str, bytes: Range<usize>) -> Range<usize> {
 
 /// A value as it is written, without its quotes. What is not a plain word (a list, an escape, a variable) is an error.
 fn plain(text: &str, bytes: Range<usize>) -> Result<Found, String> {
-    let written = &text[bytes.clone()];
     let bytes = unquoted(text, bytes);
     let value = &text[bytes.clone()];
     if value.contains(['\\', '\n', '{', '[', '$', '"', '\'']) {
-        return Err(format!("`{written}` is not a version: use an expression between slashes"));
+        return Err("what is there is not a version: use an expression between slashes".to_owned());
     }
     Ok((value.to_owned(), bytes))
 }
@@ -340,6 +342,17 @@ mod tests {
         }
         let error = read_text("Dockerfile", "node", "FROM node:1@sha256:aa\nFROM node:1-slim\nFROM node:1@sha256:bb\n");
         assert!(error.unwrap_err().contains("several versions"));
+    }
+
+    #[test]
+    fn a_version_that_is_an_address_has_no_secret() {
+        let text =
+            r#"{"x": "git+https://user:s3cret@h.example/r.git?token=s3cret", "y": "https://user:s3/key9@h.example/r"}"#;
+        let version = &read_text("a.json", "x", text).unwrap()[0];
+        let shown = "git+https://h.example/r.git";
+        assert_eq!((version.text.as_str(), version.positions[0].text.as_str()), (shown, shown));
+        assert!(!read_text("a.json", "y", text).unwrap_err().contains("key9"));
+        assert!(!read_text("a.sh", "X", "X='https://user:key9$@h.example'").unwrap_err().contains("key9"));
     }
 
     #[test]

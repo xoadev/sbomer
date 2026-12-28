@@ -1,6 +1,6 @@
 //! What a component is made of, whatever the format it is read from or written in.
 
-use crate::address::Address;
+use crate::address::{self, Address};
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use packageurl::PackageUrl;
@@ -168,6 +168,9 @@ impl Identity {
         origin: &Origin,
         hashes: &BTreeSet<Hash>,
     ) -> Result<Self, String> {
+        if [path, version.unwrap_or_default()].into_iter().any(address::is_like_one) {
+            return Err("its name or its version is an address, which is not written here".to_owned());
+        }
         let (key, value, original) = match origin {
             Origin::Usual => return Ok(Identity { purl: purl(kind, path, version, &[])?, hidden: None }),
             Origin::Registry(address) => ("repository_url", address.to_string(), address.original()),
@@ -240,7 +243,7 @@ mod tests {
     fn two_addresses_that_look_the_same_do_not_hide_each_other() {
         let add = |packages: &mut Packages, address: &str, hash: Option<&str>| {
             let hashes: BTreeSet<_> = hash.map(Hash::sha256).into_iter().collect();
-            let origin = Origin::Download(Address::new(address));
+            let origin = Origin::Download(Address::new(address).unwrap());
             let identity = Identity::new("npm", "a", Some("1.0.0"), &origin, &hashes).unwrap();
             packages.add(Package::new(identity, Kind::Library, "a", Some("1.0.0")))
         };

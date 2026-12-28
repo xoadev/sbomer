@@ -134,8 +134,8 @@ lockfiles do not have. An image or a version that depends on a variable with no 
 command fail.
 
 The credentials, the query and the fragment of an address in a lockfile are not written, nor are the
-absolute paths of a machine. A token that is part of an address's path is not told apart from the
-rest of it.
+absolute paths of a machine. An address of an unknown form makes the command fail. A token that is
+part of an address's path is not told apart from the rest of it.
 
 `--component-version` says the version of the component itself. The SBOM has the time it was made,
 or the one in [`SOURCE_DATE_EPOCH`](https://reproducible-builds.org/specs/source-date-epoch/), with

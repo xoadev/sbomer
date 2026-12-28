@@ -330,6 +330,33 @@ fn the_secrets_of_a_dart_lockfile_are_not_written() {
 }
 
 #[test]
+fn an_address_of_an_unknown_form_is_not_written() {
+    let config = "components:\n  a:\n    - deno.lock\n";
+    for url in ["https://user:s3/key9@h.example/m.ts", "user:key9@h.example/m.ts", "https:/user:key9@h.example/m.ts"] {
+        let lockfile = format!(r#"{{"version": "5", "remote": {{"{url}": "{ONES}"}}}}"#);
+        let output = sbom(repository(&[("sbomer.yaml", config), ("deno.lock", &lockfile)]).path(), "a");
+        assert_fails(&output, 1, "deno.lock: the address number 1 of `remote`: it has an address of a form");
+        assert!(!text(&output.stderr).contains("key9"));
+    }
+}
+
+#[test]
+fn a_named_version_that_is_an_address_has_no_secret_in_any_command() {
+    let config = "components:\n  a:\n    - tool: package.json#x\n    - tool: package.json#y\n";
+    let manifest = r#"{"x": "git+https://user:s3cret@h.example/r.git", "y": "https://h.example/t.tgz?token=s3cret"}"#;
+    let root = repository(&[("sbomer.yaml", config), ("package.json", manifest)]);
+    common::git(root.path(), &["init", "--quiet"]);
+    common::git(root.path(), &["add", "--all"]);
+    for (command, arguments) in
+        [("list", vec![]), ("list", vec!["--json"]), ("check", vec![]), ("check", vec!["--json"]), ("sbom", vec!["a"])]
+    {
+        let output = sbomer(command, root.path(), &arguments);
+        let printed = format!("{}{}", text(&output.stdout), text(&output.stderr));
+        assert!(printed.contains("h.example") && !printed.contains("s3cret"), "{command}: {printed}");
+    }
+}
+
+#[test]
 fn an_sbom_that_breaks_the_schema_is_not_written() {
     let config = "components:\n  server:\n    - node: Dockerfile#node\n";
     let root = repository(&[("sbomer.yaml", config), ("Dockerfile", "FROM node:1.2.3@sha256:short\n")]);

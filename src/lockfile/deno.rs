@@ -111,8 +111,9 @@ pub fn read(text: &str, packages: &mut Packages) -> Result<(), String> {
             ..Package::new(identity, Kind::Library, name, Some(version))
         })?;
     }
-    for (url, hash) in &lockfile.remote {
-        packages.add(remote(&Address::new(url), hash)?)?;
+    for (index, (url, hash)) in lockfile.remote.iter().enumerate() {
+        let read = Address::new(url).and_then(|address| packages.add(remote(&address, hash)?));
+        read.map_err(|error| format!("the address number {} of `remote`: {error}", index + 1))?;
     }
     packages.direct_is_partial |= !lockfile.workspace.links.is_empty();
     Ok(())
@@ -179,7 +180,7 @@ impl Lockfile {
     fn npm_identity(&self, key: &str) -> Result<Identity, String> {
         let (name, version) = split(key)?;
         let npm = &self.npm[key];
-        let tarball = npm.tarball.as_deref().map(Address::new);
+        let tarball = npm.tarball.as_deref().map(Address::new).transpose()?;
         let origin = tarball.map_or(Origin::Usual, Origin::Download);
         Identity::new("npm", name, Some(version), &origin, &npm.hashes(key)?)
     }
@@ -202,7 +203,7 @@ fn split(key: &str) -> Result<(&str, &str), String> {
 /// JSR has no type of its own in the specification.
 fn jsr_identity(key: &str) -> Result<Identity, String> {
     let (name, version) = split(key)?;
-    let origin = Origin::Registry(Address::new("https://jsr.io"));
+    let origin = Origin::Registry(Address::new("https://jsr.io")?);
     Identity::new("generic", name, Some(version), &origin, &BTreeSet::new())
 }
 
@@ -220,7 +221,7 @@ fn remote(address: &Address, hash: &str) -> Result<Package, String> {
     }
     if let Some(file) = VERSIONED.captures(url) {
         let (matched, [name, version]) = file.extract();
-        let origin = Origin::Download(Address::new(matched));
+        let origin = Origin::Download(Address::new(matched)?);
         return match name.strip_prefix("cdn.jsdelivr.net/gh/") {
             Some(repository) => module("github", repository, &origin, name, version),
             None => module("generic", name, &origin, name, version),

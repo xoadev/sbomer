@@ -168,6 +168,37 @@ fn two_things_do_not_share_a_name() {
 }
 
 #[test]
+fn a_name_that_is_not_plainly_text_has_quotes() {
+    let names = ["1.5", "2024", "2024-01-02", "NO", "on", "true"];
+    let files = names.map(|name| format!("{name}/yarn.lock"));
+    let root = tracked(&files.each_ref().map(|file| (file.as_str(), "")));
+    let written = proposed(root.path());
+    for name in names {
+        assert!(written.contains(&format!("  '{name}':\n")), "{written}");
+    }
+    assert_check(root.path(), "no problems\n");
+}
+
+#[test]
+fn the_name_of_the_repository_is_never_a_secret_of_its_address() {
+    for (address, name) in [
+        ("https://user:s3cret@h.example/acme/shop.git", "shop"),
+        ("git@h.example:acme/shop.git", "shop"),
+        ("https://h.example/shop/?token=s3cret", "shop"),
+        ("https://s3cret@h.example", "copy"),
+        ("https://user:s3/key9@h.example/shop", "copy"),
+        ("/home/s3cret", "copy"),
+    ] {
+        let parent = repository(&[("copy/yarn.lock", "")]);
+        let root = parent.path().join("copy");
+        git(&root, &["init", "--quiet"]);
+        git(&root, &["remote", "add", "origin", address]);
+        git(&root, &["add", "--all"]);
+        assert_eq!(proposed(&root), format!("  {name}:\n    - yarn.lock\n"), "{address}");
+    }
+}
+
+#[test]
 fn with_nothing_to_declare_it_writes_nothing() {
     let root = tracked(&[("README.md", "")]);
     let output = sbomer("init", root.path(), &[]);
