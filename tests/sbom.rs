@@ -389,7 +389,38 @@ fn what_the_build_leaves_is_added_from_anywhere() {
     };
     assert_eq!(warned(&[]), (1, true, [true, true]));
     assert_eq!(warned(&["--add", &android]), (2, true, [false, true]));
-    assert_eq!(warned(&["--add", &android, "--add", &ios]), (3, false, [false, false]));
+    assert_eq!(warned(&["--add", &android, "--add", &ios]), (3, true, [false, false]));
+
+    std::fs::write(&android, "module_dependencies { module_name: \"base\" }\n").unwrap();
+    std::fs::write(&ios, r#"{"pins": [], "version": 3}"#).unwrap();
+    assert_eq!(warned(&["--add", &android, "--add", &ios]), (1, true, [true, true]));
+}
+
+#[test]
+fn a_named_gradle_is_enough_to_warn_of_android() {
+    let config = "components:\n  app:\n    - gradle: a.sh#GRADLE\n";
+    let root = repository(&[("sbomer.yaml", config), ("a.sh", "GRADLE=1.2.3\n"), ("sdkDependencies.txt", ANDROID)]);
+    assert!(text(&sbom(root.path(), "app").stderr).contains("the native libraries of Android"));
+    let android = root.path().join("sdkDependencies.txt");
+    let output = sbomer("sbom", root.path(), &["app", "--add", android.to_str().unwrap()]);
+    assert_eq!((text(&output.stderr), output.status.code()), ("", Some(0)));
+    let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(document["compositions"][0]["dependencies"], json!(["pkg:generic/gradle@1.2.3"]));
+}
+
+#[test]
+fn what_ends_in_the_image_through_another_stage_is_said() {
+    let dockerfile = "FROM alpine:1.2.3 AS ssh\nRUN apk add openssh\nFROM base:4.5.6\nCOPY --from=ssh /ssh /ssh\n";
+    let config = "components:\n  server:\n    - base: Dockerfile#base\n";
+    let output = sbom(repository(&[("sbomer.yaml", config), ("Dockerfile", dockerfile)]).path(), "server");
+    let warning = "sbomer: warning: Dockerfile:2: what `apk add` installs is not in the SBOM, which says that it is \
+                   incomplete\n";
+    assert_eq!((text(&output.stderr), output.status.code()), (warning, Some(0)));
+    let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let components = document["components"].as_array().unwrap();
+    let scopes: Vec<_> = components.iter().map(|component| json!([component["name"], component["scope"]])).collect();
+    assert_eq!(scopes, [json!(["alpine", "required"]), json!(["base", "required"])]);
+    assert_eq!(document["compositions"][0]["dependencies"][0], "server");
 }
 
 #[test]

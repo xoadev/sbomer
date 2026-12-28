@@ -52,6 +52,8 @@ pub fn read(text: &str, packages: &mut Packages) -> Result<(), String> {
         2 | 3 => serde_json::from_str(text).map_err(invalid)?,
         _ => return Err(format!("sbomer reads versions 1 to 3 of Swift's Package.resolved, not {version}")),
     };
+    // Nothing says which ones the project asks for.
+    packages.direct_is_partial |= !pins.is_empty();
     for pin in &pins {
         let read = pin.read().and_then(|package| packages.add(package));
         read.map_err(|error| format!("`{}`: {error}", pin.identity))?;
@@ -70,7 +72,9 @@ impl Pin {
             "remoteSourceControl" => {
                 let address = Address::new(&self.location)?;
                 match address.host().zip(address.path()) {
-                    Some((host, path)) => ("swift", format!("{host}/{}", path.trim_end_matches(".git")), Origin::Usual),
+                    Some((host, path)) => {
+                        ("swift", format!("{}/{}", host.to_lowercase(), path.trim_end_matches(".git")), Origin::Usual)
+                    }
                     None => ("generic", self.identity.clone(), local.transpose()?.unwrap_or(Origin::Usual)),
                 }
             }
@@ -95,7 +99,7 @@ mod tests {
      "state": {"branch": null, "revision": "0123", "version": "1.2.3"}},
     {"package": "Branch", "repositoryURL": "git@git.example:acme/branch.git",
      "state": {"branch": "main", "revision": "4567", "version": null}},
-    {"package": "Revision", "repositoryURL": "https://user:key9@git.example/acme/group/revision",
+    {"package": "Revision", "repositoryURL": "https://user:key9@Git.Example/acme/group/revision",
      "state": {"branch": null, "revision": "89ab", "version": null}}
   ]},
   "version": 1
@@ -133,6 +137,7 @@ mod tests {
                     "pkg:swift/git.example/acme/group/revision@89ab",
                 ]
             );
+            assert!(packages.direct_is_partial);
             assert!(packages.iter().all(|package| package.direct && package.relations == Relations::Unknown));
         }
     }

@@ -135,6 +135,15 @@ impl Packages {
         Ok(())
     }
 
+    pub fn merge(&mut self, other: Packages) -> Result<(), String> {
+        self.direct_is_partial |= other.direct_is_partial;
+        other.by_purl.into_values().try_for_each(|package| self.add(package))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.by_purl.is_empty()
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = &Package> {
         self.by_purl.values()
     }

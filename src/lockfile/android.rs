@@ -52,10 +52,11 @@ fn read_library(library: &Message, repositories: &[Option<String>]) -> Result<Pa
     let mut hashes = BTreeSet::new();
     if let Some(digests) = library.message("digests")? {
         digests.knows(&["sha256"])?;
-        let digest = digests.bytes("sha256")?;
-        hashes.extend(
-            digest.map(|digest| Hash::sha256(&digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>())),
-        );
+        let digest = digests.bytes("sha256")?.unwrap_or_default();
+        if digest.len() != 32 {
+            return Err(format!("its SHA-256 has {} bytes, and not 32", digest.len()));
+        }
+        hashes.insert(Hash::sha256(&digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>()));
     }
     let Some(maven) = library.message("maven_library")? else {
         if hashes.is_empty() {
@@ -106,8 +107,12 @@ impl Message {
         let mut field: Option<String> = None;
         let mut rest = text.as_bytes();
         while !rest.is_empty() {
-            let line = text.as_bytes()[..text.len() - rest.len()].iter().filter(|byte| **byte == b'\n').count() + 1;
-            let unknown = || format!("sbomer does not know the format of its line {line}");
+            let start = text.len() - rest.len();
+            // Counted only for an error: a file can have many thousand tokens.
+            let unknown = || {
+                let line = text.as_bytes()[..start].iter().filter(|byte| **byte == b'\n').count() + 1;
+                format!("sbomer does not know the format of its line {line}")
+            };
             let token = TOKEN.captures(rest).ok_or_else(unknown)?;
             rest = &rest[token[0].len()..];
             let mut value = None;
@@ -233,7 +238,7 @@ library {
     version: "1.0.0"
   }
   digests {
-    sha256: "\001\"{\\\n\xffa8"
+    sha256: "\001\"{\\\n\xffa8ABCDEFGHIJKLMNOPQRSTUVWX"
   }
   repo_index {
   }
@@ -257,7 +262,7 @@ library {
 }
 library {
   digests {
-    sha256: "\002"
+    sha256: "\0020123456789012345678901234567890"
   }
 }
 library_dependencies {
@@ -307,13 +312,19 @@ repositories {
             read,
             [
                 (
-                    "pkg:generic/local-library?checksum=sha256:02&download_url=file:%2F%2F.",
+                    "pkg:generic/local-library?checksum=sha256:0230313233343536373839303132333435363738393031323334353637383930&download_url=file:%2F%2F.",
                     true,
                     Relations::Unknown,
-                    vec!["02"],
+                    vec!["0230313233343536373839303132333435363738393031323334353637383930"],
                     vec![]
                 ),
-                (first, true, Relations::Complete, vec!["01227b5c0aff6138"], vec![third, second]),
+                (
+                    first,
+                    true,
+                    Relations::Complete,
+                    vec!["01227b5c0aff61384142434445464748494a4b4c4d4e4f505152535455565758"],
+                    vec![third, second]
+                ),
                 (third, false, Relations::Complete, vec![], vec![first]),
                 (second, false, Relations::Complete, vec![], vec![]),
             ]
@@ -329,6 +340,7 @@ repositories {
             ("dependency_index: 3", "dependency_index: 4", "there is no library 4"),
             ("value: 1", "value: 2", "library 1: there is no repository 2"),
             ("dependency_index: 3", "dependency_index: -3", "line 47"),
+            ("\\0020", "\\002", "library 3: its SHA-256 has 31 bytes, and not 32"),
             ("\\002", "\\q", "line 33"),
             ("\\002", "\\777", "line 33"),
             ("  }\n}\n", "  }\n", "it is cut short"),
@@ -338,5 +350,13 @@ repositories {
             let error = read(&changed).err().unwrap();
             assert!(error.contains(reason), "{error}");
         }
+    }
+
+    #[test]
+    fn a_large_file_does_not_take_long() {
+        let library = "library { maven_library { groupId: \"a\" artifactId: \"b\" version: \"1.0.0\" } }\n";
+        let started = std::time::Instant::now();
+        assert_eq!(read(&library.repeat(20_000)).unwrap().iter().count(), 1);
+        assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
     }
 }

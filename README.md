@@ -126,8 +126,11 @@ What `check` reports, always with its file:
 - **The versions with a name.** What is known to only build or test (`pnpm`, `gradle`, `rust`… the
   list is in `src/sbom.rs`) has the scope `excluded`, and any other name is `required`.
 
-- **The images of every Dockerfile the component names**: `required` the base of the last stage and
-  what that stage copies from an image, `excluded` the others.
+- **The images of every Dockerfile the component names**: `required` those that can end in the last
+  stage, because it starts from them or copies from them, directly or through another stage, and
+  `excluded` the others. What `apk add`, `apt-get install`, `dnf`, `microdnf` or `yum install` puts
+  in such a stage is only known when it is built: the SBOM says that it is incomplete, with a
+  warning.
 
 What is only for development is `excluded` where the lockfile tells it apart. Every importer of a
 pnpm workspace counts as shipped, and only its `devDependencies` are `excluded`. A pnpm package with
@@ -147,7 +150,8 @@ which the same files give the same SBOM.
 ### The native libraries of an app
 
 No file of a repository lists them until the app is built. `--add <file>` reads what the build
-leaves behind as one more lockfile of the component, wherever it is, and can be repeated:
+leaves behind as one more lockfile of the component, and can be repeated. The file can be anywhere,
+and a relative path is from the current directory, not from `--root`:
 
 ```sh
 sbomer sbom app --add app/build/outputs/sdk-dependencies/release/sdkDependencies.txt
@@ -163,8 +167,9 @@ sbomer sbom app --add app/build/outputs/sdk-dependencies/release/sdkDependencies
   `.xcodeproj`, when it resolves the packages, and it may be in the repository already: then it is
   declared as any other lockfile. CocoaPods is not read.
 
-A component with a `verification-metadata.xml` and no `sdkDependencies.txt`, or with a version named
-`xcode` and no `Package.resolved`, gives a warning, and its SBOM says that it is incomplete.
+A component with a `verification-metadata.xml` or a version named `gradle` and no
+`sdkDependencies.txt`, or with a version named `xcode` and no `Package.resolved`, gives a warning,
+and its SBOM says that it is incomplete.
 
 ### Options
 

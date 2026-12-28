@@ -1,6 +1,6 @@
 use crate::config::{Component, Config, FILE, Field, Reference, Target};
 use crate::cyclonedx::Product;
-use crate::dockerfile::{self, Image};
+use crate::dockerfile::{self, Dockerfile, Image, Install};
 use crate::lockfile::{ANDROID_LIBRARIES, SWIFT_PACKAGES, VERIFICATION_METADATA};
 use crate::package::{self, Hash, Kind, Package, Packages, Relations, Scope};
 use crate::problem::Problem;
@@ -81,14 +81,23 @@ fn packages(root: &Path, component: &Component, added: &[PathBuf]) -> Result<(Pa
         }
     }
     let named = named(&readings);
-    let mut images: BTreeMap<&str, Vec<Image>> = BTreeMap::new();
+    let mut images: BTreeMap<&str, Dockerfile> = BTreeMap::new();
+    let mut with_packages = HashSet::new();
+    let mut read_lockfile = |file: &str, text: &str, packages: &mut Packages| {
+        let mut own = Packages::default();
+        lockfile::read(file, text, &named, &mut own)?;
+        if !own.is_empty() {
+            with_packages.insert(tracked::name(file).to_owned());
+        }
+        packages.merge(own)
+    };
     for (reference, versions) in &readings {
         let file = reference.file.as_str();
         let added = reference::read_file(root, file).and_then(|text| match &reference.target {
-            Target::Lockfile => lockfile::read(file, &text, &named, &mut packages),
+            Target::Lockfile => read_lockfile(file, &text, &mut packages),
             Target::Version { name, field } => {
                 let is_image = dockerfile::is_dockerfile(file) && {
-                    let images = images.entry(file).or_insert_with(|| dockerfile::images(&text));
+                    let images = &images.entry(file).or_insert_with(|| dockerfile::read(&text)).images;
                     matches!(field, Field::Image(_)) || images.iter().any(|image| reads(versions, image))
                 };
                 if is_image { Ok(()) } else { add_named(name, versions, &mut packages) }
@@ -98,37 +107,45 @@ fn packages(root: &Path, component: &Component, added: &[PathBuf]) -> Result<(Pa
             errors += &format!("sbomer: {file}: {error}\n");
         }
     }
-    for (file, images) in images {
-        if let Err(error) = images.iter().try_for_each(|image| add_image(image, &mut packages)) {
+    let mut warnings = String::new();
+    for (file, dockerfile) in images {
+        for Install { line, command } in &dockerfile.installs {
+            warnings += &format!(
+                "sbomer: warning: {file}:{line}: what `{command}` installs is not in the SBOM, which says that it is \
+                 incomplete\n"
+            );
+        }
+        if let Err(error) = dockerfile.images.iter().try_for_each(|image| add_image(image, &mut packages)) {
             errors += &format!("sbomer: {file}: {error}\n");
         }
     }
     for file in added {
         let text = std::fs::read_to_string(file).map_err(|error| error.to_string());
-        let read = text.and_then(|text| lockfile::read(&file.to_string_lossy(), &text, &named, &mut packages));
+        let read = text.and_then(|text| read_lockfile(&file.to_string_lossy(), &text, &mut packages));
         if let Err(error) = read {
             errors += &format!("sbomer: {}: {error}\n", file.display());
         }
     }
-    let warnings = without_native_libraries(component, added);
+    warnings += &without_native_libraries(component, added, &with_packages);
     packages.direct_is_partial |= !warnings.is_empty();
     if errors.is_empty() { Ok((packages, warnings)) } else { Err(errors) }
 }
 
 /// A warning for each platform that the component is built for, as far as it says, and whose native libraries it does not
 /// have: no file of a repository lists them until it is built.
-fn without_native_libraries(component: &Component, added: &[PathBuf]) -> String {
-    let declared = component.references.iter().filter(|reference| matches!(reference.target, Target::Lockfile));
-    let declared = declared.map(|reference| tracked::name(&reference.file).to_owned());
-    let added = added.iter().filter_map(|file| Some(file.file_name()?.to_string_lossy().into_owned()));
-    let files: HashSet<String> = declared.chain(added).collect();
-    let is_for_ios = component
-        .references
-        .iter()
-        .any(|reference| matches!(reference.target, Target::Version { .. }) && reference.name() == "xcode");
-    let platforms =
-        [(files.contains(VERIFICATION_METADATA), "Android", ANDROID_LIBRARIES), (is_for_ios, "iOS", SWIFT_PACKAGES)];
-    let missing = platforms.into_iter().filter(|(is_built, _, file)| *is_built && !files.contains(*file));
+fn without_native_libraries(component: &Component, added: &[PathBuf], with_packages: &HashSet<String>) -> String {
+    let is_named = |name: &str| {
+        let mut references = component.references.iter();
+        references.any(|reference| matches!(reference.target, Target::Version { .. }) && reference.name() == name)
+    };
+    let has_metadata =
+        component.references.iter().any(|reference| tracked::name(&reference.file) == VERIFICATION_METADATA)
+            || added.iter().any(|file| file.ends_with(VERIFICATION_METADATA));
+    let platforms = [
+        (has_metadata || is_named("gradle"), "Android", ANDROID_LIBRARIES),
+        (is_named("xcode"), "iOS", SWIFT_PACKAGES),
+    ];
+    let missing = platforms.into_iter().filter(|(is_built, _, file)| *is_built && !with_packages.contains(*file));
     let warning = |(_, platform, file): (bool, &str, &str)| {
         format!(
             "sbomer: warning: {}: the native libraries of {platform} are not in the SBOM, which says that it is \

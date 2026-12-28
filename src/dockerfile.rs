@@ -2,7 +2,7 @@
 
 use crate::reference::BYTE_ORDER_MARK;
 use regex::Regex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::Path;
 use std::sync::LazyLock;
@@ -14,6 +14,14 @@ static COPY_FROM: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?i)^(?:COPY|ADD)
 static MOUNT_FROM: LazyLock<Regex> = LazyLock::new(|| pattern(r"--mount=(?:\S*,)?from=([^\s,]+)"));
 /// A whole word: `<<<` is a string for the command, and the `<<` of `$((1<<2))` is inside a word.
 static HEREDOC: LazyLock<Regex> = LazyLock::new(|| pattern(r#"^\d*<<(-?)["']?([^<"']+)["']?$"#));
+static RUN: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?i)^RUN\s"));
+/// The package managers of the systems, with their options before the verb, in a line or in the list of the exec form.
+static INSTALL: LazyLock<Regex> = LazyLock::new(|| {
+    let (space, option) = (r#"[\s",\\]+"#, r#"-[^\s",]+[\s",\\]+(?:[^\s",=]+=[^\s",]+[\s",\\]+)?"#);
+    pattern(&format!(
+        r"\b(?:(apk){space}(?:{option})*(add)|(apt-get|apt|microdnf|dnf|yum){space}(?:{option})*(install))\b"
+    ))
+});
 static VARIABLE: LazyLock<Regex> = LazyLock::new(|| pattern(r"\$(?:(\w+)|\{(\w+)(?::?-([^}]*))?\})"));
 
 fn pattern(expression: &str) -> Regex {
@@ -35,7 +43,8 @@ pub struct Image {
     pub version: String,
     /// Where the version is written: an ARG's default, when the image takes it from one.
     pub bytes: Range<usize>,
-    /// Whether what it has ends in the image: it is a base of the last stage, or that stage copies from it.
+    /// Whether what it has can end in the image: the last stage starts from it, copies from it, or does either with a
+    /// stage that does.
     pub ships: bool,
     /// Whether it can take a variable: only the `FROM` of a stage, and not a `--from` nor a mount.
     pub takes_variables: bool,
@@ -63,6 +72,21 @@ struct Stage {
     name: Option<String>,
     /// The stage it starts from, when it is not an image from outside.
     base: Option<usize>,
+    /// The stages it copies from.
+    copies: Vec<usize>,
+}
+
+pub struct Dockerfile {
+    /// Every image from outside, in order: the bases of the stages, and what is copied or mounted from an image.
+    pub images: Vec<Image>,
+    /// Where a stage that ends in the image installs packages of its system, which only the build knows.
+    pub installs: Vec<Install>,
+}
+
+pub struct Install {
+    pub line: usize,
+    /// `apk add`.
+    pub command: String,
 }
 
 /// The images a name stands for: those with that full name, or else those whose last part it is.
@@ -75,15 +99,19 @@ pub fn named<'images>(images: &'images [Image], name: &str) -> Vec<&'images Imag
     }
 }
 
-/// Every image from outside, in order: the bases of the stages, and what is copied or mounted from an image. A variable
-/// with no default before the first FROM stays as it is written.
 pub fn images(text: &str) -> Vec<Image> {
+    read(text).images
+}
+
+/// A variable with no default before the first FROM stays as it is written.
+pub fn read(text: &str) -> Dockerfile {
     let mut images = Vec::new();
     let mut arguments: HashMap<&str, Expanded> = HashMap::new();
     let mut stages: Vec<Stage> = Vec::new();
     // The stage of each image that is copied into it or its base, and not only mounted for a RUN.
     let mut stage_of: Vec<Option<usize>> = Vec::new();
-    for Instruction { start, text: instruction } in instructions(text) {
+    let mut installs: Vec<(Option<usize>, Install)> = Vec::new();
+    for Instruction { start, text: instruction, heredocs } in instructions(text) {
         let in_text = |found: regex::Match<'_>| start + found.start()..start + found.end();
         if let Some(from) = FROM.captures(&instruction) {
             let reference =
@@ -93,7 +121,7 @@ pub fn images(text: &str) -> Vec<Image> {
                 images.push(reference.image());
                 stage_of.push(Some(stages.len()));
             }
-            stages.push(Stage { name: from.get(2).map(|name| name.as_str().to_lowercase()), base });
+            stages.push(Stage { name: from.get(2).map(|name| name.as_str().to_lowercase()), base, copies: Vec::new() });
         } else if ARG.is_match(&instruction) {
             for argument in DEFAULT.captures_iter(&instruction).filter(|_| stages.is_empty()) {
                 let name = in_text(argument.get(1).expect("the name always matches"));
@@ -102,27 +130,54 @@ pub fn images(text: &str) -> Vec<Image> {
                 arguments.insert(&text[name], default);
             }
         } else {
-            let copied = COPY_FROM.captures_iter(&instruction).map(|copied| (copied, stages.len().checked_sub(1)));
+            let current = stages.len().checked_sub(1);
+            let copied = COPY_FROM.captures_iter(&instruction).map(|copied| (copied, current));
             let mounted = MOUNT_FROM.captures_iter(&instruction).map(|mounted| (mounted, None));
             for (source, stage) in copied.chain(mounted) {
                 let source = source.get(1).expect("the group always matches");
-                let is_number = source.as_str().bytes().all(|byte| byte.is_ascii_digit());
-                if !is_number && stage_named(&stages, source.as_str()).is_none() {
+                let number = source.as_str().parse().ok();
+                if let Some(copied) = number.or_else(|| stage_named(&stages, source.as_str())) {
+                    if let Some(stage) = stage {
+                        stages[stage].copies.push(copied);
+                    }
+                } else {
                     let image = Expanded::new(text, in_text(source), &HashMap::new()).image();
                     images.push(Image { takes_variables: false, ..image });
                     stage_of.push(stage);
                 }
             }
+            for (part, start) in [(instruction.as_str(), start), (&text[heredocs.clone()], heredocs.start)] {
+                let found = INSTALL.captures_iter(part).filter(|_| RUN.is_match(&instruction));
+                installs.extend(found.zip(std::iter::repeat(current)).map(|(command, stage)| {
+                    let at = start + command.get(0).map_or(0, |command| command.start());
+                    let line = text[..at].matches('\n').count() + 1;
+                    let (tool, verb) = [(1, 2), (3, 4)]
+                        .into_iter()
+                        .find_map(|(tool, verb)| Some((command.get(tool)?.as_str(), command.get(verb)?.as_str())))
+                        .expect("one of the two forms always matches");
+                    (stage, Install { line, command: format!("{tool} {verb}") })
+                }));
+            }
         }
     }
-    let mut shipped = stages.len().checked_sub(1);
-    while let Some(stage) = shipped {
-        for (image, _) in images.iter_mut().zip(&stage_of).filter(|(_, of)| **of == Some(stage)) {
-            image.ships = true;
-        }
-        shipped = stages[stage].base;
+    let shipping = shipping(&stages);
+    for (image, stage) in images.iter_mut().zip(stage_of) {
+        image.ships = stage.is_some_and(|stage| shipping.contains(&stage));
     }
-    images
+    let installs = installs.into_iter().filter(|(stage, _)| stage.is_some_and(|stage| shipping.contains(&stage)));
+    Dockerfile { images, installs: installs.map(|(_, install)| install).collect() }
+}
+
+/// The last stage, and those it takes something from, directly or through another.
+fn shipping(stages: &[Stage]) -> HashSet<usize> {
+    let mut found = HashSet::new();
+    let mut pending: Vec<_> = stages.len().checked_sub(1).into_iter().collect();
+    while let Some(index) = pending.pop() {
+        if let Some(stage) = stages.get(index).filter(|_| found.insert(index)) {
+            pending.extend(stage.base.iter().chain(&stage.copies));
+        }
+    }
+    found
 }
 
 /// The image that a reference on its own names, with its variables that have a default replaced.
@@ -139,9 +194,11 @@ struct Instruction {
     start: usize,
     /// As written, but with spaces for what only continues it on the next line, so that each byte keeps its place.
     text: String,
+    /// The bytes of the heredocs after it.
+    heredocs: Range<usize>,
 }
 
-/// The instructions, without the heredocs after them: a `FROM` inside a RUN or a heredoc is not one.
+/// The instructions, apart from the heredocs after them: a `FROM` inside a RUN or a heredoc is not one.
 fn instructions(text: &str) -> Vec<Instruction> {
     let mut found: Vec<Instruction> = Vec::new();
     let without_mark = text.strip_prefix(BYTE_ORDER_MARK).unwrap_or(text);
@@ -152,7 +209,7 @@ fn instructions(text: &str) -> Vec<Instruction> {
         let written = line.trim();
         let is_blank = written.is_empty() || written.starts_with('#');
         if !continues && !is_blank {
-            found.push(Instruction { start, text: String::new() });
+            found.push(Instruction { start, text: String::new(), heredocs: 0..0 });
         }
         if let Some(instruction) = found.last_mut().filter(|_| continues || !is_blank) {
             let kept = if is_blank { "" } else { line.trim_end().trim_end_matches('\\') };
@@ -160,9 +217,11 @@ fn instructions(text: &str) -> Vec<Instruction> {
             instruction.text += &" ".repeat(line.len() - kept.len());
             continues = is_blank || written.ends_with('\\');
             if !continues {
+                let first = start + line.len();
                 for heredoc in heredocs(&instruction.text) {
                     start += skip_heredoc(&mut lines, &heredoc);
                 }
+                instruction.heredocs = first..start + line.len();
             }
         }
         start += line.len();
@@ -372,9 +431,43 @@ mod tests {
         let ships = |text: &str| {
             images(text).into_iter().filter(|image| image.ships).map(|image| image.name).collect::<Vec<_>>()
         };
-        assert_eq!(ships("FROM build:1 AS a\nCOPY --from=tool:1 / /\nFROM base:1\nCOPY --from=a / /\n"), ["base"]);
+        assert_eq!(ships("FROM build:1 AS a\nCOPY --from=tool:1 / /\nFROM base:1\n"), ["base"]);
+        assert_eq!(
+            ships("FROM build:1 AS a\nCOPY --from=tool:1 / /\nFROM a AS b\nFROM base:1\nCOPY --from=b / /\n"),
+            ["build", "tool", "base"]
+        );
+        assert_eq!(ships("FROM build:1\nFROM base:1\nCOPY --from=0 / /\n"), ["build", "base"]);
+        assert_eq!(ships("FROM build:1 AS a\nFROM base:1\nRUN --mount=from=a,target=/a true\n"), ["base"]);
         assert_eq!(ships("FROM base:1 AS a\nFROM other:1\nFROM a\nCOPY --from=tool:1 / /\n"), ["base", "tool"]);
         assert_eq!(ships("FROM base:1\nRUN --mount=from=tool:1,target=/t true\n"), ["base"]);
+    }
+
+    #[test]
+    fn what_a_stage_that_ships_installs_is_found_in_its_line() {
+        let installs = |text: &str| {
+            let installs = read(text).installs.into_iter().map(|install| (install.line, install.command));
+            installs.collect::<Vec<_>>()
+        };
+        for (run, line, command) in [
+            ("RUN apk add openssh", 2, "apk add"),
+            ("RUN apk --no-cache add a", 2, "apk add"),
+            ("RUN set -e; \\\n  # why\n  apt-get -y -o A::B=c \\\n  install a", 4, "apt-get install"),
+            ("RUN [\"microdnf\", \"-y\", \"install\", \"a\"]", 2, "microdnf install"),
+            ("RUN <<EOF\nset -e\ndnf install -y a\nEOF", 4, "dnf install"),
+            ("RUN yum install a && true", 2, "yum install"),
+        ] {
+            let expected = [(line, command.to_owned())];
+            assert_eq!(installs(&format!("FROM a:1\n{run}\n")), expected, "{run}");
+            assert_eq!(
+                installs(&format!("FROM a:1 AS b\n{run}\nFROM scratch\nCOPY --from=b / /\n")),
+                expected,
+                "{run}"
+            );
+            assert_eq!(installs(&format!("FROM a:1 AS b\n{run}\nFROM scratch\n")), [], "{run}");
+        }
+        for run in ["RUN apt-get update && ./install", "RUN snapk add a", "COPY apk add", "RUN npm install"] {
+            assert_eq!(installs(&format!("FROM a:1\n{run}\n")), [], "{run}");
+        }
     }
 
     #[test]

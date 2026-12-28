@@ -1,7 +1,7 @@
 //! Reads the version a reference points at.
 
 use crate::config::{Field, Reference, Target};
-use crate::{address, dockerfile, document};
+use crate::{address, dockerfile, document, tracked};
 use regex::Regex;
 use serde::Serialize;
 use std::io::ErrorKind;
@@ -67,7 +67,7 @@ pub fn read(root: &Path, reference: &Reference) -> Result<Vec<Version>, String> 
             vec![plain(&text, bytes)?]
         }
         Field::Image(name) => image(&text, name)?,
-        Field::Variable(name) => variable(&text, name)?,
+        Field::Variable(name) => variable(&reference.file, &text, name)?,
         Field::Expression(expression) => matches(&text, expression),
     };
     let versions = grouped(&text, found)?;
@@ -148,9 +148,16 @@ fn image(text: &str, name: &str) -> Result<Vec<Found>, String> {
     Ok(matching.into_iter().map(|image| (image.version.clone(), image.bytes.clone())).collect())
 }
 
-fn variable(text: &str, name: &str) -> Result<Vec<Found>, String> {
+fn is_makefile(file: &str) -> bool {
+    let name = tracked::name(file).to_ascii_lowercase();
+    ["makefile", "gnumakefile"].contains(&name.as_str()) || name.ends_with(".mk")
+}
+
+/// In a script the value is a word, that a `;` ends. In a Makefile it is the rest of the line.
+fn variable(file: &str, text: &str, name: &str) -> Result<Vec<Found>, String> {
+    let value = if is_makefile(file) { r"[^\s#](?:[^\n#]*[^\s#])?|" } else { r"[^\s#;]*" };
     let assignment = format!(
-        r#"(?m)^[ \t]*(?:(?:export|readonly|local|declare|override)[ \t]+(?:-\w+[ \t]+)*)*{}[ \t]*(?:\?|:{{1,3}})?=[ \t]*("[^"\n]*"|'[^'\n]*'|[^\s#;]*)"#,
+        r#"(?m)^[ \t]*(?:(?:export|readonly|local|declare|override)[ \t]+(?:-\w+[ \t]+)*)*{}[ \t]*(?:\?|:{{1,3}})?=[ \t]*("[^"\n]*"|'[^'\n]*'|{value})"#,
         regex::escape(name)
     );
     let assignment = Regex::new(&assignment).map_err(|error| error.to_string())?;
@@ -268,6 +275,12 @@ mod tests {
         assert_reads("a.sh", "TOOL", "#!/bin/sh\nMY_TOOL=9\nexport TOOL=\"1.2.3\" # why\n", "1.2.3", 3, 14);
         assert_reads("a.sh", "TOOL", "TOOL=1.2.3; echo\n", "1.2.3", 1, 6);
         assert_reads("Makefile", "TOOL", "TOOL ?= 1.2.3\nTOOL_B := 2\n", "1.2.3", 1, 9);
+        let image = "images;android-36;apis";
+        for file in ["Makefile", "GNUmakefile", "a.mk"] {
+            assert_reads(file, "TOOL", &format!("export TOOL ?= {image} \t# why\n"), image, 1, 16);
+        }
+        assert_reads("a.sh", "TOOL", &format!("TOOL={image}\n"), "images", 1, 6);
+        assert_reads("Makefile", "TOOL", "TOOL =\nOTHER = 1\n", "", 1, 7);
     }
 
     #[test]
