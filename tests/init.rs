@@ -220,6 +220,58 @@ fn an_image_is_never_named_as_a_type_of_package() {
     }
 }
 
+const ACTION: &str = "runs:
+  using: composite
+  steps:
+    - uses: actions/cache@0123456789abcdef0123456789abcdef01234567 # v1.2.3
+    - uses: acme/tools/lint@89abcdef0123456789abcdef0123456789abcdef
+    - uses: ./own
+    - uses: docker://a.example/tool:4.5.6-slim
+";
+
+#[test]
+fn what_a_published_action_uses_is_declared_and_checked() {
+    let expected = r#"  shop:
+    - github/actions/cache: 'action.yml#/actions/cache@([^\s"'']+)/'
+    - github/acme/tools: 'action.yml#/acme/tools/lint@([^\s"'']+)/'
+    - tool: 'action.yml#/\- uses: docker://a\.example/tool:([^\s"''-]+)/'
+"#;
+    let root =
+        tracked(&[("action.yml", ACTION), (".github/actions/a/action.yml", "runs: {steps: [{uses: a/b@v1}]}\n")]);
+    assert_eq!(proposed(root.path()), expected);
+    assert_check(root.path(), "no problems\n");
+    let output = sbomer("sbom", root.path(), &["shop"]);
+    for purl in [
+        "pkg:github/actions/cache@0123456789abcdef0123456789abcdef01234567",
+        "pkg:github/acme/tools@89abcdef0123456789abcdef0123456789abcdef",
+        "pkg:docker/tool@4.5.6-slim?repository_url=a.example",
+    ] {
+        assert!(text(&output.stdout).contains(&format!("\"purl\": \"{purl}\"")), "{}", text(&output.stdout));
+    }
+
+    std::fs::write(root.path().join("action.yml"), format!("{ACTION}    - uses: acme/other@1.2.3\n")).unwrap();
+    assert_check(root.path(), "undeclared: github/acme/other: no component names this use of action.yml\n");
+    let moving = ACTION.replace("0123456789abcdef0123456789abcdef01234567", "v4");
+    std::fs::write(root.path().join("action.yml"), moving).unwrap();
+    assert_check(root.path(), "unpinned: github/actions/cache: v4 in action.yml:4\n");
+
+    std::fs::remove_file(root.path().join("sbomer.yaml")).unwrap();
+    let output = sbomer("init", root.path(), &[]);
+    let note = "- action.yml: a version in an input's default or in a script is declared by hand\n";
+    assert!(text(&output.stdout).contains(note));
+}
+
+#[test]
+fn an_action_that_nobody_declares_is_one_problem_and_one_that_uses_nothing_is_none() {
+    let files = [("yarn.lock", ""), ("sbomer.yaml", "components:\n  a:\n    - yarn.lock\n")];
+    let with = |action: &str| tracked(&[&files[..], &[("a/action.yaml", action)]].concat());
+    let message = "undeclared: a/action.yaml: no component names it, and it takes github/actions/cache, \
+                   github/acme/tools, a.example/tool\n";
+    assert_check(with(ACTION).path(), message);
+    assert_check(with("runs: {using: node24, main: a.js}\n").path(), "no problems\n");
+    assert_check(tracked(&[&files[..], &[(".github/a/action.yml", ACTION)]].concat()).path(), "no problems\n");
+}
+
 #[test]
 fn with_nothing_to_declare_it_writes_nothing() {
     let root = tracked(&[("README.md", "")]);

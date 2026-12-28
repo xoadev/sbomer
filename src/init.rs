@@ -5,7 +5,7 @@ use crate::config::{self, Component, Config, FILE, Reference, Target};
 use crate::package;
 use crate::problem::{Kind, Problem};
 use crate::reference::{self, Version};
-use crate::{Outcome, check, dockerfile, document, tracked};
+use crate::{Outcome, action, check, dockerfile, document, tracked};
 use indexmap::{IndexMap, IndexSet};
 use regex::Regex;
 use serde_json::Value;
@@ -36,7 +36,8 @@ pub fn run(root: &Path) -> Result<Outcome, String> {
     }
     let (config, mut notes) = propose(root)?;
     if config.components.is_empty() {
-        return Err(format!("git tracks nothing to declare in {}, so no {FILE} is written", root.display()));
+        let notes: String = notes.iter().map(|note| format!("\n- {note}")).collect();
+        return Err(format!("git tracks nothing to declare in {}, so no {FILE} is written{notes}", root.display()));
     }
     let left = check::problems(root, &config, OffsetDateTime::now_utc().date())?;
     let left = left.iter().filter(|problem| matches!(problem.kind, Kind::BrokenReference | Kind::Undeclared));
@@ -64,7 +65,7 @@ fn propose(root: &Path) -> Result<(Config, Vec<String>), String> {
     let mut finder = Finder { root, shared: HashSet::new(), notes: Vec::new() };
     let carriers: Vec<_> = files
         .iter()
-        .filter(|file| dockerfile::is_dockerfile(file) || tracked::carries_versions(file))
+        .filter(|file| dockerfile::is_dockerfile(file) || action::is_action(file) || tracked::carries_versions(file))
         .filter_map(|file| finder.read(file).map(|text| (file.as_str(), text)))
         .collect();
     finder.shared = shared_names(&carriers);
@@ -130,6 +131,9 @@ fn shared_names(carriers: &[(&str, String)]) -> HashSet<String> {
             dockerfile::images(text)
         } else if tracked::is_compose_file(file) {
             compose_images(text).into_iter().map(|(image, _)| image).collect()
+        } else if action::is_action(file) {
+            let uses = action::uses(text).unwrap_or_default();
+            uses.into_iter().filter(|used| used.is_image).map(|used| used.from).collect()
         } else {
             Vec::new()
         };
@@ -184,6 +188,9 @@ impl Finder<'_> {
         if dockerfile::is_dockerfile(file) {
             return self.dockerfile(file, text);
         }
+        if action::is_action(file) {
+            return self.action(file, text);
+        }
         let found = match tracked::name(file) {
             ".nvmrc" | ".node-version" => self.first_of("node", file, &[r"/^v?(\d\S*)/", r"/(?m)^v?([^#\s]\S*)/"]),
             ".python-version" => self.first_of("python", file, &[r"/^(\d\S*)/", r"/(?m)^([^#\s]\S*)/"]),
@@ -200,6 +207,25 @@ impl Finder<'_> {
             return self.whole(file);
         }
         found.into_iter().map(|(reference, _)| reference).collect()
+    }
+
+    fn action(&mut self, file: &str, text: &str) -> Vec<Reference> {
+        let uses = action::uses(text).map_err(|error| self.notes.push(format!("{file}: {error}"))).unwrap_or_default();
+        let mut found = Vec::new();
+        for action::Use { from, is_image } in uses {
+            let mut fields = expressions(text, from.bytes.clone());
+            let name = if is_image {
+                self.image_name(&from.name)
+            } else {
+                let line = &text[..from.bytes.start];
+                let place = line.rsplit([' ', '\t', '"', '\'', '\n']).next().unwrap_or(line);
+                fields.insert(0, format!(r#"/{}([^\s"']+)/"#, regex::escape(place)));
+                from.name
+            };
+            found.extend(self.first_or_note(&name, file, &fields.iter().map(String::as_str).collect::<Vec<_>>()));
+        }
+        self.notes.push(format!("{file}: a version in an input's default or in a script is declared by hand"));
+        without_repetitions(found).into_iter().map(|(reference, _)| reference).collect()
     }
 
     fn whole(&mut self, file: &str) -> Vec<Reference> {

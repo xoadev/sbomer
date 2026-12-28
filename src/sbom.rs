@@ -5,7 +5,7 @@ use crate::lockfile::{ANDROID_LIBRARIES, SWIFT_PACKAGES, VERIFICATION_METADATA};
 use crate::package::{self, Hash, Kind, Package, Packages, Relations, Scope};
 use crate::problem::Problem;
 use crate::reference::{self, Version};
-use crate::{Outcome, cyclonedx, lockfile, tracked};
+use crate::{Outcome, action, cyclonedx, lockfile, tracked};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use time::OffsetDateTime;
@@ -100,7 +100,14 @@ fn packages(root: &Path, component: &Component, added: &[PathBuf]) -> Result<(Pa
                     let images = &images.entry(file).or_insert_with(|| dockerfile::read(&text)).images;
                     matches!(field, Field::Image(_)) || images.iter().any(|image| reads(versions, image))
                 };
-                if is_image { Ok(()) } else { add_named(name, versions, &mut packages) }
+                if is_image {
+                    return Ok(());
+                }
+                let uses = if action::is_action(file) { action::uses(&text)? } else { Vec::new() };
+                match uses.iter().find(|used| used.is_image && reads(versions, &used.from)) {
+                    Some(used) => add_image(&used.from, &mut packages),
+                    None => add_named(name, versions, &mut packages),
+                }
             }
         });
         if let Err(error) = added {

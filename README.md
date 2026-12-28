@@ -105,10 +105,11 @@ What `check` reports, always with its file:
 - **Unpinned**: a version that moves: empty, a name with no number (`latest`, `stable`, `lts`), a
   range, or only the major. An image with a digest is pinned.
 - **Undeclared**: a file git tracks that carries versions and that no component names: a lockfile, a
-  Dockerfile, an image inside a declared one, or a file that pins a tool (`.nvmrc`,
-  `rust-toolchain.toml`, a compose file…). `src/check.rs` has them all. Workflows and manifests with
-  a lockfile are not looked at, nor is the `# syntax=` line of a Dockerfile, and a version in a
-  script or a Makefile counts only when declared.
+  Dockerfile, an image inside a declared one, the `action.yml` of a published action, something that
+  a declared one uses, or a file that pins a tool (`.nvmrc`, `rust-toolchain.toml`, a compose
+  file…). `src/tracked.rs` has them all. The workflows and the actions inside `.github/` and the
+  manifests with a lockfile are not looked at, nor is the `# syntax=` line of a Dockerfile, and a
+  version in a script or a Makefile counts only when declared.
 - **Broken reference**, as in `list`.
 - **An exception** that has expired, or whose versions no longer differ.
 

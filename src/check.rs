@@ -2,7 +2,7 @@ use crate::config::{Config, Exception, FILE, Field, Reference, Target};
 use crate::dockerfile::{self, Image};
 use crate::problem::{Kind, Problem};
 use crate::reference::{self, Version};
-use crate::{JSON_FORMAT, Outcome, tracked};
+use crate::{JSON_FORMAT, Outcome, action, tracked};
 use indexmap::{IndexMap, IndexSet};
 use regex::Regex;
 use serde_json::json;
@@ -181,18 +181,23 @@ fn undeclared(
         if broken.iter().any(|reference| reference.file == file) {
             continue;
         }
-        if !dockerfile::is_dockerfile(&file) {
+        let (what, found) = if dockerfile::is_dockerfile(&file) {
+            ("image", reference::read_file(root, &file).map(|text| dockerfile::images(&text)))
+        } else if action::is_action(&file) {
+            let uses = reference::read_file(root, &file).and_then(|text| action::uses(&text));
+            ("use", uses.map(|uses| uses.into_iter().map(|used| used.from).collect()))
+        } else {
             if !is_declared && tracked::carries_versions(&file) {
                 problems.push(undeclared_file(&file, "no component names it"));
             }
             continue;
-        }
-        match reference::read_file(root, &file).map(|text| dockerfile::images(&text)) {
+        };
+        match found {
             Err(reason) => problems.push(undeclared_file(&file, &format!("nothing says what it takes: {reason}"))),
-            Ok(images) if is_declared => problems.extend(undeclared_images(&file, &images, readings)),
-            Ok(images) if images.is_empty() => {}
-            Ok(images) => {
-                let names = unique(images.iter().map(|image| image.name.clone())).join(", ");
+            Ok(found) if is_declared => problems.extend(undeclared_inside(&file, what, &found, readings)),
+            Ok(found) if found.is_empty() => {}
+            Ok(found) => {
+                let names = unique(found.iter().map(|image| image.name.clone())).join(", ");
                 problems.push(undeclared_file(&file, &format!("no component names it, and it takes {names}")));
             }
         }
@@ -210,7 +215,8 @@ fn undeclared_file(file: &str, message: &str) -> Problem {
     }
 }
 
-fn undeclared_images(file: &str, images: &[Image], readings: &[Reading]) -> Vec<Problem> {
+/// What a declared file takes from outside and no component names: its images, or what an action uses.
+fn undeclared_inside(file: &str, what: &str, images: &[Image], readings: &[Reading]) -> Vec<Problem> {
     let mut by_name: IndexMap<&str, Vec<&Image>> = IndexMap::new();
     for image in images.iter().filter(|image| !readings.iter().any(|reading| declares(reading, file, images, image))) {
         by_name.entry(&image.name).or_default().push(image);
@@ -220,7 +226,7 @@ fn undeclared_images(file: &str, images: &[Image], readings: &[Reading]) -> Vec<
         name: name.to_owned(),
         files: vec![file.to_owned()],
         versions: unique(found.iter().map(|image| image.version.clone())),
-        message: format!("no component names this image of {file}"),
+        message: format!("no component names this {what} of {file}"),
     };
     by_name.into_iter().map(problem).collect()
 }
