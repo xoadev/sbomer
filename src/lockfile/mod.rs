@@ -1,5 +1,6 @@
 mod android;
 mod cargo;
+mod cargo_manifests;
 mod deno;
 mod pnpm;
 mod pub_dart;
@@ -8,8 +9,36 @@ mod terraform;
 mod uv;
 
 use crate::package::Packages;
-use crate::{address, tracked};
+use crate::{address, reference, tracked};
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+/// Where a lockfile is, for what the files beside it say.
+pub struct Directory<'root> {
+    /// Nothing is read out of it.
+    pub root: &'root Path,
+    /// From the root.
+    pub path: PathBuf,
+}
+
+impl Directory<'_> {
+    fn read(&self, file: &str) -> Result<String, String> {
+        reference::read_file(self.root, &self.path.join(file).to_string_lossy())
+    }
+
+    /// The names of the directories in one of its own.
+    fn directories(&self, path: &str) -> Vec<String> {
+        let entries = std::fs::read_dir(self.root.join(&self.path).join(path)).into_iter().flatten().flatten();
+        let directories = entries.filter(|entry| entry.path().is_dir());
+        directories.map(|entry| entry.file_name().to_string_lossy().into_owned()).collect()
+    }
+
+    /// The same for every way of writing a path.
+    fn resolved(&self, path: &str) -> PathBuf {
+        let path = self.root.join(&self.path).join(path);
+        path.canonicalize().unwrap_or(path)
+    }
+}
 
 /// What Gradle leaves of a build. It lists what the build downloads, tools included, and not what ships.
 pub const VERIFICATION_METADATA: &str = "verification-metadata.xml";
@@ -18,9 +47,15 @@ pub const SWIFT_PACKAGES: &str = "Package.resolved";
 
 /// Adds every package of a lockfile. One that sbomer cannot read is an error, never left out, but for Gradle's
 /// `VERIFICATION_METADATA`, which gives none. `named` has the component's named versions.
-pub fn read(file: &str, text: &str, named: &HashMap<String, String>, packages: &mut Packages) -> Result<(), String> {
+pub fn read(
+    file: &str,
+    text: &str,
+    directory: &Directory,
+    named: &HashMap<String, String>,
+    packages: &mut Packages,
+) -> Result<(), String> {
     let read = match tracked::name(file) {
-        "Cargo.lock" => cargo::read(text, packages),
+        "Cargo.lock" => cargo::read(text, directory, packages),
         "deno.lock" => deno::read(text, packages),
         "pnpm-lock.yaml" => pnpm::read(text, packages),
         "pubspec.lock" => pub_dart::read(text, named, packages),
