@@ -111,8 +111,6 @@ pub struct Packages {
     by_purl: BTreeMap<String, Package>,
     /// The component asks for something that no file describes.
     pub direct_is_partial: bool,
-    /// What somebody has to know of how it was read.
-    pub warnings: Vec<String>,
 }
 
 impl Packages {
@@ -143,7 +141,6 @@ impl Packages {
 
     pub fn merge(&mut self, other: Packages) -> Result<(), String> {
         self.direct_is_partial |= other.direct_is_partial;
-        self.warnings.extend(other.warnings);
         other.by_purl.into_values().try_for_each(|package| self.add(package))
     }
 

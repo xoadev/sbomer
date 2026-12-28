@@ -1,7 +1,7 @@
 use crate::config::{Component, Config, FILE, Field, Reference, Target};
 use crate::cyclonedx::Product;
 use crate::dockerfile::{self, ALPINE_INSTALL, Dockerfile, Image, Install};
-use crate::lockfile::{ALPINE_LIST, ANDROID_LIBRARIES, Directory, SWIFT_PACKAGES, VERIFICATION_METADATA};
+use crate::lockfile::{ALPINE_LIST, ANDROID_LIBRARIES, SWIFT_PACKAGES, VERIFICATION_METADATA};
 use crate::package::{self, Hash, Kind, Package, Packages, Relations, Scope};
 use crate::problem::Problem;
 use crate::reference::{self, Version};
@@ -84,12 +84,9 @@ fn packages(root: &Path, component: &Component, added: &[PathBuf]) -> Result<(Pa
     let mut images: BTreeMap<&str, Dockerfile> = BTreeMap::new();
     let mut with_packages = HashSet::new();
     let mut alpine_lists = 0;
-    let mut read_lockfile = |file: &str, text: &str, directory: &Directory, packages: &mut Packages| {
+    let mut read_lockfile = |file: &str, text: &str, packages: &mut Packages| {
         let mut own = Packages::default();
-        lockfile::read(file, text, directory, &named, &mut own)?;
-        for warning in &mut own.warnings {
-            *warning = format!("sbomer: warning: {file}: {warning}\n");
-        }
+        lockfile::read(file, text, &named, &mut own)?;
         if !own.is_empty() {
             with_packages.insert(tracked::name(file).to_owned());
             alpine_lists += usize::from(lockfile::is_alpine_list(file));
@@ -99,10 +96,7 @@ fn packages(root: &Path, component: &Component, added: &[PathBuf]) -> Result<(Pa
     for (reference, versions) in &readings {
         let file = reference.file.as_str();
         let added = reference::read_file(root, file).and_then(|text| match &reference.target {
-            Target::Lockfile => {
-                let path = Path::new(file).parent().map(Path::to_owned).unwrap_or_default();
-                read_lockfile(file, &text, &Directory { root, path }, &mut packages)
-            }
+            Target::Lockfile => read_lockfile(file, &text, &mut packages),
             Target::Version { name, field } => {
                 let is_image = dockerfile::is_dockerfile(file) && {
                     let images = &images.entry(file).or_insert_with(|| dockerfile::read(&text)).images;
@@ -134,16 +128,7 @@ fn packages(root: &Path, component: &Component, added: &[PathBuf]) -> Result<(Pa
     }
     for file in added {
         let text = std::fs::read_to_string(file).map_err(|error| error.to_string());
-        let read = text.and_then(|text| {
-            // `parent` of a file's name alone is empty, and not the current directory.
-            let parent = file.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."));
-            read_lockfile(
-                &file.to_string_lossy(),
-                &text,
-                &Directory { root: parent, path: PathBuf::new() },
-                &mut packages,
-            )
-        });
+        let read = text.and_then(|text| read_lockfile(&file.to_string_lossy(), &text, &mut packages));
         if let Err(error) = read {
             errors += &format!("sbomer: {}: {error}\n", file.display());
         }
@@ -151,7 +136,6 @@ fn packages(root: &Path, component: &Component, added: &[PathBuf]) -> Result<(Pa
     warnings += &without_installed(&installs, alpine_stages, alpine_lists);
     warnings += &without_native_libraries(component, added, &with_packages);
     packages.direct_is_partial |= !warnings.is_empty();
-    warnings.insert_str(0, &packages.warnings.concat());
     if errors.is_empty() { Ok((packages, warnings)) } else { Err(errors) }
 }
 

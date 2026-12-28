@@ -121,7 +121,7 @@ What `check` reports, always with its file:
   | Lockfile                            | Hashes         | Relations      | Tells development apart         |
   | ----------------------------------- | -------------- | -------------- | ------------------------------- |
   | `pnpm-lock.yaml`, version 9         | Yes            | Yes            | Yes                             |
-  | `Cargo.lock`                        | Yes            | Yes            | With its `Cargo.toml` files     |
+  | `Cargo.lock`                        | Yes            | Yes            | No                              |
   | `deno.lock`, versions 4 and 5       | Not of modules | Not of modules | No                              |
   | `pubspec.lock`                      | Yes            | No             | Only what is asked for directly |
   | `.terraform.lock.hcl`               | No             | No             | No                              |
@@ -137,12 +137,6 @@ What `check` reports, always with its file:
 
   The hashes of `uv.lock` are of files, the source and a wheel per platform: none is the package's,
   and they are not in the SBOM. Its `dev-dependencies` are what is only for development.
-
-  `Cargo.lock` does not say what is only for development or the build: the `Cargo.toml` files of the
-  project's own crates, beside it, do. What is in doubt is `required`: an optional dependency, one
-  of another platform, a crate with several versions when any of them ships, and what a crate from
-  outside asks for its own build. Without all of those files, everything is `required`, with a
-  warning.
 
   The hash of a JSR package is that of its version's manifest, which has the ones of its files.
 
