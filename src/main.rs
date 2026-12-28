@@ -1,0 +1,93 @@
+mod config;
+mod dockerfile;
+mod document;
+mod list;
+mod problem;
+mod reference;
+
+use clap::{Args, Parser, Subcommand};
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+const VERSION: &str = match option_env!("SBOMER_VERSION") {
+    Some(version) => version,
+    None => "dev",
+};
+
+const PROBLEMS_FOUND: u8 = 1;
+const WRONG_USAGE: u8 = 2;
+
+/// Reads sbomer.yaml, which names a repository's components and where each of their versions is written.
+///
+/// Exit codes: 0 fine, 1 problems found, 2 wrong usage or an unreadable sbomer.yaml.
+#[derive(Parser)]
+#[command(name = "sbomer", version = VERSION)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Each component's versions, and the file each comes from
+    List(Common),
+}
+
+#[derive(Args)]
+struct Common {
+    /// The repository to read
+    #[arg(long, default_value = ".")]
+    root: PathBuf,
+    /// Print JSON
+    #[arg(long)]
+    json: bool,
+}
+
+/// What a command prints, and whether it found problems.
+struct Outcome {
+    stdout: String,
+    stderr: String,
+    problems: bool,
+}
+
+fn main() -> ExitCode {
+    match run(&Cli::parse().command) {
+        Ok(outcome) => {
+            eprint!("{}", outcome.stderr);
+            if let Err(error) = print(&outcome.stdout) {
+                eprintln!("sbomer: cannot write the output: {error}");
+                return ExitCode::from(PROBLEMS_FOUND);
+            }
+            ExitCode::from(if outcome.problems { PROBLEMS_FOUND } else { 0 })
+        }
+        Err(message) => {
+            eprintln!("sbomer: {message}");
+            ExitCode::from(WRONG_USAGE)
+        }
+    }
+}
+
+fn run(command: &Command) -> Result<Outcome, String> {
+    match command {
+        Command::List(common) => {
+            let config = read_config(&common.root)?;
+            Ok(list::run(&common.root, &config, common.json))
+        }
+    }
+}
+
+fn read_config(root: &Path) -> Result<config::Config, String> {
+    let path = root.join(config::FILE);
+    let text = std::fs::read_to_string(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+    config::parse(&text).map_err(|error| format!("{}: {error}", path.display()))
+}
+
+/// Prints to stdout, where a reader that leaves early (`sbomer list | head`) is not an error.
+fn print(text: &str) -> std::io::Result<()> {
+    let mut stdout = std::io::stdout().lock();
+    match stdout.write_all(text.as_bytes()).and_then(|()| stdout.flush()) {
+        Err(error) if error.kind() == ErrorKind::BrokenPipe => Ok(()),
+        result => result,
+    }
+}

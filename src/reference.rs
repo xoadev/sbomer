@@ -1,0 +1,254 @@
+//! Reads the version a reference points at.
+
+use crate::config::{Field, Reference, Target};
+use crate::{dockerfile, document};
+use regex::Regex;
+use serde::Serialize;
+use std::ops::Range;
+use std::path::Path;
+
+/// A version as a file writes it, and each place where it does.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Version {
+    pub text: String,
+    pub positions: Vec<Position>,
+}
+
+/// Where a version is written: enough to change it and leave the rest of the file as it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct Position {
+    /// From 1, as `column`, which counts characters.
+    pub line: usize,
+    pub column: usize,
+    /// In bytes from the start of the file, as `end`.
+    pub start: usize,
+    pub end: usize,
+}
+
+impl Position {
+    fn new(text: &str, bytes: &Range<usize>) -> Self {
+        let before = &text[..bytes.start];
+        let line_start = before.rfind('\n').map_or(0, |newline| newline + 1);
+        Position {
+            line: before.matches('\n').count() + 1,
+            column: before[line_start..].chars().count() + 1,
+            start: bytes.start,
+            end: bytes.end,
+        }
+    }
+}
+
+/// The versions a reference reads, none for a lockfile. More than one only for an image's variants (`1.2.3` and
+/// `1.2.3-slim`). An error says why the reference is broken.
+pub fn read(root: &Path, reference: &Reference) -> Result<Vec<Version>, String> {
+    let path = root.join(&reference.file);
+    if !path.exists() {
+        return Err("the file does not exist".to_owned());
+    }
+    let Target::Version { field, .. } = &reference.target else {
+        return if path.is_file() { Ok(Vec::new()) } else { Err("it is not a file".to_owned()) };
+    };
+    let text = std::fs::read_to_string(&path).map_err(|error| format!("cannot read the file: {error}"))?;
+    let found = match field {
+        Field::Path(keys) => {
+            let bytes = document::locate(&reference.file, &text, keys)?;
+            vec![plain(&text, bytes)?]
+        }
+        Field::Image(name) => image(&text, name)?,
+        Field::Variable(name) => variable(&text, name)?,
+        Field::Expression(expression) => matches(&text, expression),
+    };
+    let versions = grouped(&text, found);
+    let same = |version: &Version| match field {
+        Field::Image(_) => without_variant(&version.text) == without_variant(&versions[0].text),
+        _ => version.text == versions[0].text,
+    };
+    if versions.is_empty() {
+        Err("nothing matches in the file".to_owned())
+    } else if !versions.iter().all(same) {
+        let texts: Vec<_> = versions.iter().map(|version| version.text.as_str()).collect();
+        Err(format!("it matches several versions: {}", texts.join(", ")))
+    } else {
+        Ok(versions)
+    }
+}
+
+type Found = (String, Range<usize>);
+
+fn grouped(text: &str, found: Vec<Found>) -> Vec<Version> {
+    let mut versions: Vec<Version> = Vec::new();
+    for (version, bytes) in found {
+        let position = Position::new(text, &bytes);
+        match versions.iter_mut().find(|known| known.text == version) {
+            Some(known) => known.positions.push(position),
+            None => versions.push(Version { text: version, positions: vec![position] }),
+        }
+    }
+    versions
+}
+
+/// A value as it is written, without its quotes. What is not a plain word (a list, an escape, a variable) is an error.
+fn plain(text: &str, mut bytes: Range<usize>) -> Result<Found, String> {
+    let written = &text[bytes.clone()];
+    for quote in ['"', '\''] {
+        if written.len() > 1 && written.starts_with(quote) && written.ends_with(quote) {
+            bytes = bytes.start + 1..bytes.end - 1;
+        }
+    }
+    let value = &text[bytes.clone()];
+    if value.contains(['\\', '\n', '{', '[', '$', '"', '\'']) {
+        return Err(format!("`{written}` is not a version: use an expression between slashes"));
+    }
+    Ok((value.to_owned(), bytes))
+}
+
+/// `name` in full, or else the last part of only one image's name.
+fn image(text: &str, name: &str) -> Result<Vec<Found>, String> {
+    let images = dockerfile::images(text);
+    let is_full = images.iter().any(|image| image.name == name);
+    let matching: Vec<_> = images
+        .into_iter()
+        .filter(|image| if is_full { image.name == name } else { image.name.rsplit('/').next() == Some(name) })
+        .collect();
+    if let Some(other) = matching.iter().find(|image| image.name != matching[0].name) {
+        return Err(format!("it is short for `{}` and `{}`: write the one it is", matching[0].name, other.name));
+    }
+    if matching.is_empty() {
+        return Err(format!("the file has no image `{name}`"));
+    }
+    Ok(matching.into_iter().map(|image| (image.version, image.bytes)).collect())
+}
+
+fn variable(text: &str, name: &str) -> Result<Vec<Found>, String> {
+    let assignment = format!(
+        r#"(?m)^[ \t]*(?:(?:export|readonly|local|declare|override)[ \t]+(?:-\w+[ \t]+)*)*{}[ \t]*(?:\?|:{{1,3}})?=[ \t]*("[^"\n]*"|'[^'\n]*'|[^\s#;]*)"#,
+        regex::escape(name)
+    );
+    let assignment = Regex::new(&assignment).map_err(|error| error.to_string())?;
+    let found: Vec<_> = assignment
+        .captures_iter(text)
+        .filter_map(|assigned| assigned.get(1))
+        .map(|value| plain(text, value.range()))
+        .collect::<Result<_, _>>()?;
+    if found.is_empty() { Err(format!("the file does not set `{name}`")) } else { Ok(found) }
+}
+
+fn matches(text: &str, expression: &Regex) -> Vec<Found> {
+    let groups = expression.captures_iter(text).filter_map(|matched| matched.get(1));
+    groups.map(|version| (version.as_str().to_owned(), version.range())).collect()
+}
+
+/// `1.2.3` for `1.2.3-slim@sha256:…`. A tag that is no number (`nonroot`) has no version but itself.
+pub fn without_variant(image_version: &str) -> &str {
+    let tag = image_version.split('@').next().unwrap_or_default();
+    let is_number = tag.strip_prefix('v').unwrap_or(tag).starts_with(|first: char| first.is_ascii_digit());
+    if is_number { tag.split('-').next().unwrap_or_default() } else { image_version }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config;
+
+    fn read_text(file: &str, field: &str, text: &str) -> Result<Vec<Version>, String> {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join(file), text).unwrap();
+        let config = config::parse(&format!("components:\n  one:\n    - tool: '{file}#{field}'\n")).unwrap();
+        read(root.path(), &config.components[0].references[0])
+    }
+
+    /// Reads one version and checks that its position is exactly where the file writes it.
+    #[track_caller]
+    fn assert_reads(file: &str, field: &str, text: &str, version: &str, line: usize, column: usize) {
+        let versions = read_text(file, field, text).unwrap();
+        assert_eq!(versions.len(), 1);
+        assert_eq!(versions[0].text, version);
+        let position = versions[0].positions[0];
+        assert_eq!((position.line, position.column), (line, column));
+        assert_eq!(&text[position.start..position.end], version);
+    }
+
+    #[test]
+    fn a_path_in_yaml() {
+        assert_reads("a.yaml", "environment.flutter", "# ñ\nenvironment:\n  flutter: 1.10 # why\n", "1.10", 3, 12);
+        assert_reads("a.yml", "jobs.1.xcode", "jobs:\n  - xcode: 1\n  - xcode: \"26.1\"\n", "26.1", 3, 13);
+        assert_reads("a.yaml", "ñ", "ñ: 'é'\n", "é", 1, 5);
+    }
+
+    #[test]
+    fn a_path_in_json() {
+        assert_reads(
+            "a.json",
+            "engines.node",
+            "{\n\t\"engines\": {\"node\": \"1.2.3\"},\n\t\"b\": [1]\n}\n",
+            "1.2.3",
+            2,
+            23,
+        );
+        assert_reads("a.json", "tools.1", "{\"tools\": [1, 1.10, {}]}", "1.10", 1, 15);
+    }
+
+    #[test]
+    fn a_path_in_toml() {
+        assert_reads("a.toml", "toolchain.channel", "[toolchain]\nchannel = \"1.2.3\"\n", "1.2.3", 2, 12);
+        assert_reads("a.toml", "tools.node", "tools = { node = '4.5.6' }\n", "4.5.6", 1, 19);
+    }
+
+    #[test]
+    fn an_image_in_a_dockerfile() {
+        assert_reads("Dockerfile", "node", "# a\nFROM node:1.2.3-slim AS b\n", "1.2.3-slim", 2, 11);
+        assert_reads("Dockerfile", "denoland/deno", "FROM denoland/deno:1.2.3\n", "1.2.3", 1, 20);
+        assert_reads("a.Dockerfile", "deno", "FROM denoland/deno:1.2.3\n", "1.2.3", 1, 20);
+    }
+
+    #[test]
+    fn a_variable_in_a_script_or_a_makefile() {
+        assert_reads("a.sh", "TOOL", "#!/bin/sh\nMY_TOOL=9\nexport TOOL=\"1.2.3\" # why\n", "1.2.3", 3, 14);
+        assert_reads("a.sh", "TOOL", "TOOL=1.2.3; echo\n", "1.2.3", 1, 6);
+        assert_reads("Makefile", "TOOL", "TOOL ?= 1.2.3\nTOOL_B := 2\n", "1.2.3", 1, 9);
+    }
+
+    #[test]
+    fn an_expression_in_any_file() {
+        assert_reads("a.sh", r"/tool@(\S+)/", "npm i tool@1.2.3 other\n", "1.2.3", 1, 12);
+        assert_reads("Dockerfile", r"/tool@(\S+)/", "RUN npm i tool@1.2.3\n", "1.2.3", 1, 16);
+    }
+
+    #[test]
+    fn the_same_version_twice_is_one_with_two_positions() {
+        let versions = read_text("a.txt", r"/tool@(\S+)/", "tool@1.2.3\ntool@1.2.3\n").unwrap();
+        assert_eq!(versions.len(), 1);
+        assert_eq!(versions[0].positions.iter().map(|position| position.line).collect::<Vec<_>>(), [1, 2]);
+    }
+
+    #[test]
+    fn an_image_and_its_variant_are_the_same_version() {
+        let versions =
+            read_text("Dockerfile", "node", "FROM node:1.2.3 AS a\nFROM node:1.2.3-slim@sha256:ab\n").unwrap();
+        let texts: Vec<_> = versions.iter().map(|version| version.text.as_str()).collect();
+        assert_eq!(texts, ["1.2.3", "1.2.3-slim@sha256:ab"]);
+    }
+
+    #[test]
+    fn a_broken_reference_says_why() {
+        for (file, field, text, reason) in [
+            ("a.txt", "/tool@(.*)/", "nothing", "nothing matches"),
+            ("a.txt", "/tool@(.*)/", "tool@1\ntool@2", "several versions: 1, 2"),
+            ("Dockerfile", "node", "FROM node:1.2.3\nFROM node:1.2.4", "several versions: 1.2.3, 1.2.4"),
+            ("Dockerfile", "node", "FROM a/node:1\nFROM b/node:1", "short for `a/node` and `b/node`"),
+            ("Dockerfile", "node", "FROM deno:1", "no image `node`"),
+            ("a.sh", "TOOL", "OTHER=1", "does not set `TOOL`"),
+            ("a.sh", "TOOL", "TOOL=${OTHER}", "is not a version"),
+            ("a.yaml", "a.b", "a: {c: 1}", "there is no `b`"),
+            ("a.yaml", "a.b", "a: 1", "something with `b` inside"),
+            ("a.json", "a", "{\"a\": [1]}", "is not a version"),
+            ("a.json", "a.3", "{\"a\": [1]}", "there is no `3` in the list"),
+            ("a.toml", "a.b", "[a]\nc = 1", "there is no `b`"),
+            ("a.toml", "a", "a = ", ""),
+        ] {
+            let error = read_text(file, field, text).unwrap_err();
+            assert!(error.contains(reason), "{file}#{field}: {error}");
+            assert!(!error.contains('\n'), "{file}#{field}: {error}");
+        }
+    }
+}

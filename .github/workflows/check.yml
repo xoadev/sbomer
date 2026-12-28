@@ -1,0 +1,57 @@
+name: check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    # edited: a new title changes the squash commit, and so the version it releases.
+    types: [opened, edited, reopened, synchronize]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # An edit of the description runs the title only, in a group of its own, so it never cancels a full run.
+  group: check-${{ github.ref }}-${{ github.event.action == 'edited' && 'title' || 'all' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  title:
+    uses: xoadev/xoa-base/.github/workflows/title.yml@b43e6e521c272356cb56272c6a665ec57da6ab40 # v0.5.9
+
+  check:
+    if: github.event.action != 'edited'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.rustup/toolchains
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: rust-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: rust-${{ runner.os }}-
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: 1.27.2
+          cache: false
+      - uses: xoadev/xoa-base/.github/actions/linters@b43e6e521c272356cb56272c6a665ec57da6ab40 # v0.5.9
+
+      - run: make -k check
+
+      # The files of a release, built here too: a change that breaks them is found on its pull request.
+      - name: Both static binaries
+        run: make release-files
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbomer-${{ github.run_number }}
+          path: release/sbomer-*
+          retention-days: 14

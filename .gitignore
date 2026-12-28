@@ -1,0 +1,13 @@
+/target/
+/release/
+.xoa-base/
+# ide
+.idea/
+*.iml
+.vscode/
+# os
+.DS_Store
+# each machine's own
+.claude/settings.local.json
+.claude/worktrees/
+*.env
