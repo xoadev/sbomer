@@ -264,6 +264,14 @@ mod tests {
             ("npm/@a", "write npm/name or npm/@scope/name"),
             ("npm/a/b", "write npm/name or npm/@scope/name"),
             ("npm/", "write npm/name or npm/@scope/name"),
+            ("npm/@a/b/c", "write npm/name or npm/@scope/name"),
+            ("maven/a/b/c", "write maven/namespace/name"),
+            ("github/a/b/c", "write github/namespace/name"),
+            ("conan/a/b/c", "write conan/name or conan/namespace/name"),
+            ("brew/a/b", "write brew/name or brew/owner/repository/name"),
+            ("swift/h.example/a", "write swift/host/owner/name"),
+            ("NPM/leaflet", "write npm/name or npm/@scope/name"),
+            ("Maven/a/b", "write maven/namespace/name"),
         ] {
             let error = with(name, "a.sh#A").unwrap_err();
             assert!(
@@ -272,7 +280,10 @@ mod tests {
             );
         }
         assert!(with("composer/composer", "Dockerfile#composer/composer").is_ok());
-        assert!(with("acme/a", "a.sh#A").is_ok());
+        for name in ["acme/a", "golang/h.example/a/b/c", "swift/h.example/a/b/c", "brew/a/b/c", "docker/a/b/c", "npm/a"]
+        {
+            assert!(with(name, "a.sh#A").is_ok(), "{name}");
+        }
     }
 
     #[test]

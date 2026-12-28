@@ -200,84 +200,85 @@ impl Identity {
     }
 }
 
-/// Whether a type of package has a namespace before its name.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Namespace {
-    Required,
-    Optional,
-    None,
-}
+/// For a type whose namespace is a path.
+const MANY: usize = usize::MAX;
 
-/// Every type of the specification: <https://github.com/package-url/purl-spec/tree/main/types>.
-const TYPES: [(&str, Namespace); 45] = [
-    ("alpm", Namespace::Required),
-    ("apk", Namespace::Required),
-    ("bazel", Namespace::None),
-    ("bitbucket", Namespace::Required),
-    ("bitnami", Namespace::None),
-    ("brew", Namespace::Optional),
-    ("cargo", Namespace::None),
-    ("chrome-extension", Namespace::None),
-    ("cocoapods", Namespace::None),
-    ("composer", Namespace::Required),
-    ("conan", Namespace::Optional),
-    ("conda", Namespace::None),
-    ("cpan", Namespace::Optional),
-    ("cran", Namespace::None),
-    ("deb", Namespace::Required),
-    ("docker", Namespace::Optional),
-    ("gem", Namespace::None),
-    ("generic", Namespace::Optional),
-    ("git", Namespace::Required),
-    ("github", Namespace::Required),
-    ("golang", Namespace::Required),
-    ("hackage", Namespace::None),
-    ("hex", Namespace::Optional),
-    ("huggingface", Namespace::Required),
-    ("julia", Namespace::None),
-    ("luarocks", Namespace::Optional),
-    ("maven", Namespace::Required),
-    ("mlflow", Namespace::None),
-    ("nix", Namespace::Required),
-    ("npm", Namespace::Optional),
-    ("nuget", Namespace::None),
-    ("oci", Namespace::None),
-    ("opam", Namespace::None),
-    ("otp", Namespace::None),
-    ("pub", Namespace::None),
-    ("pypi", Namespace::None),
-    ("qpkg", Namespace::Required),
-    ("rpm", Namespace::Required),
-    ("spack", Namespace::Required),
-    ("swid", Namespace::Optional),
-    ("swift", Namespace::Required),
-    ("vcpkg", Namespace::None),
-    ("virtual", Namespace::Required),
-    ("vscode-extension", Namespace::Required),
-    ("yocto", Namespace::Optional),
+/// Every type of the specification, with the fewest and the most levels of its namespace:
+/// <https://github.com/package-url/purl-spec/tree/main/types>.
+const TYPES: [(&str, usize, usize); 45] = [
+    ("alpm", 1, 1),
+    ("apk", 1, 1),
+    ("bazel", 0, 0),
+    ("bitbucket", 1, 1),
+    ("bitnami", 0, 0),
+    ("brew", 0, 2),
+    ("cargo", 0, 0),
+    ("chrome-extension", 0, 0),
+    ("cocoapods", 0, 0),
+    ("composer", 1, 1),
+    ("conan", 0, 1),
+    ("conda", 0, 0),
+    ("cpan", 0, 1),
+    ("cran", 0, 0),
+    ("deb", 1, 1),
+    ("docker", 0, MANY),
+    ("gem", 0, 0),
+    ("generic", 0, MANY),
+    ("git", 1, MANY),
+    ("github", 1, 1),
+    ("golang", 1, MANY),
+    ("hackage", 0, 0),
+    ("hex", 0, 1),
+    ("huggingface", 1, 1),
+    ("julia", 0, 0),
+    ("luarocks", 0, 1),
+    ("maven", 1, 1),
+    ("mlflow", 0, 0),
+    ("nix", 1, 1),
+    ("npm", 0, 1),
+    ("nuget", 0, 0),
+    ("oci", 0, 0),
+    ("opam", 0, 0),
+    ("otp", 0, 0),
+    ("pub", 0, 0),
+    ("pypi", 0, 0),
+    ("qpkg", 1, 1),
+    ("rpm", 1, 1),
+    ("spack", 1, 1),
+    ("swid", 0, 2),
+    ("swift", 2, MANY),
+    ("vcpkg", 0, 0),
+    ("virtual", 1, 1),
+    ("vscode-extension", 1, 1),
+    ("yocto", 0, 1),
 ];
 
 /// The type that a name starts with, as `npm` in `npm/leaflet`, and the rest of it. A name whose first part is no type
 /// is a plain one, whatever it has.
 pub fn typed(name: &str) -> Result<Option<(&'static str, &str)>, String> {
     let Some((first, rest)) = name.split_once('/') else { return Ok(None) };
-    let Some((kind, namespace)) = TYPES.into_iter().find(|(kind, _)| *kind == first) else { return Ok(None) };
-    let has_namespace = rest.contains('/');
-    let form = match namespace {
-        _ if rest.split('/').any(str::is_empty) => "a name",
-        Namespace::Required if !has_namespace => "a namespace and a name",
-        Namespace::None if has_namespace => "a name with no namespace",
-        Namespace::Optional if kind == "npm" && rest.starts_with('@') != has_namespace => {
-            "a name, or a scope and a name"
-        }
-        _ => return Ok(Some((kind, rest))),
+    let Some((kind, fewest, most)) = TYPES.into_iter().find(|(kind, ..)| kind.eq_ignore_ascii_case(first)) else {
+        return Ok(None);
     };
-    let example = match namespace {
-        Namespace::Required => format!("{kind}/namespace/name"),
-        _ if kind == "npm" => "npm/name or npm/@scope/name".to_owned(),
-        _ => format!("{kind}/name"),
+    let levels = rest.matches('/').count();
+    let is_whole = match kind {
+        "npm" => rest.starts_with('@') == (levels == 1) && levels <= 1,
+        // A tap has an owner and a repository.
+        "brew" => levels != 1 && levels <= most,
+        _ => (fewest..=most).contains(&levels),
     };
-    Err(format!("`{name}` starts with a type of package, `{kind}`, that asks for {form}: write {example}"))
+    if first == kind && is_whole && !rest.split('/').any(str::is_empty) {
+        return Ok(Some((kind, rest)));
+    }
+    let form = match (kind, fewest, most) {
+        ("npm", ..) => "npm/name or npm/@scope/name".to_owned(),
+        ("brew", ..) => "brew/name or brew/owner/repository/name".to_owned(),
+        ("swift", ..) => "swift/host/owner/name".to_owned(),
+        (_, 0, 0) => format!("{kind}/name"),
+        (_, 0, _) => format!("{kind}/name or {kind}/namespace/name"),
+        _ => format!("{kind}/namespace/name"),
+    };
+    Err(format!("`{name}` starts with a type of package, `{kind}`, and is not a whole name of it: write {form}"))
 }
 
 /// `pkg:<kind>/<path>@<version>?<qualifiers>`, where the last part of `path` is the name.
