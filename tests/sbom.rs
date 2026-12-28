@@ -108,7 +108,7 @@ fn a_patched_package_is_not_the_published_one() {
     let root =
         repository(&[("sbomer.yaml", "components:\n  a:\n    - pnpm-lock.yaml\n"), ("pnpm-lock.yaml", &lockfile)]);
     let output = sbom(root.path(), "a");
-    let document: Value = serde_json::from_slice(&output.stdout).expect(text(&output.stderr));
+    let document: Value = serde_json::from_slice(&output.stdout).unwrap();
     let ships = &document["components"][1];
     assert_eq!((&ships["purl"], &ships["hashes"]), (&json!("pkg:npm/ships@1.0.0"), &Value::Null));
     let published = json!({
