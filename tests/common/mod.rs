@@ -1,3 +1,6 @@
+// Each file of tests compiles it, and uses what it needs.
+#![allow(dead_code, reason = "not every file of tests uses everything")]
+
 use std::path::Path;
 use std::process::{Command, Output};
 use tempfile::TempDir;
@@ -19,4 +22,8 @@ pub fn sbomer(command: &str, root: &Path, arguments: &[&str]) -> Output {
 
 pub fn text(bytes: &[u8]) -> &str {
     std::str::from_utf8(bytes).unwrap()
+}
+
+pub fn git(root: &Path, arguments: &[&str]) {
+    assert!(Command::new("git").arg("-C").arg(root).args(arguments).status().unwrap().success());
 }

@@ -125,6 +125,11 @@ pub fn images(text: &str) -> Vec<Image> {
     images
 }
 
+/// The image that a reference on its own names, with its variables that have a default replaced.
+pub fn image(reference: &str) -> Image {
+    Expanded::new(reference, 0..reference.len(), &HashMap::new()).image()
+}
+
 fn stage_named(stages: &[Stage], name: &str) -> Option<usize> {
     let name = name.to_lowercase();
     stages.iter().rposition(|stage| stage.name.as_ref() == Some(&name))

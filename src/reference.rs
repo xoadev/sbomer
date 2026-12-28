@@ -115,14 +115,17 @@ fn grouped(text: &str, found: Vec<Found>) -> Vec<Version> {
     versions
 }
 
-/// A value as it is written, without its quotes. What is not a plain word (a list, an escape, a variable) is an error.
-fn plain(text: &str, mut bytes: Range<usize>) -> Result<Found, String> {
+/// The bytes of a value without its quotes, if it has them.
+pub fn unquoted(text: &str, bytes: Range<usize>) -> Range<usize> {
     let written = &text[bytes.clone()];
-    for quote in ['"', '\''] {
-        if written.len() > 1 && written.starts_with(quote) && written.ends_with(quote) {
-            bytes = bytes.start + 1..bytes.end - 1;
-        }
-    }
+    let is_in = |quote: char| written.len() > 1 && written.starts_with(quote) && written.ends_with(quote);
+    if is_in('"') || is_in('\'') { bytes.start + 1..bytes.end - 1 } else { bytes }
+}
+
+/// A value as it is written, without its quotes. What is not a plain word (a list, an escape, a variable) is an error.
+fn plain(text: &str, bytes: Range<usize>) -> Result<Found, String> {
+    let written = &text[bytes.clone()];
+    let bytes = unquoted(text, bytes);
     let value = &text[bytes.clone()];
     if value.contains(['\\', '\n', '{', '[', '$', '"', '\'']) {
         return Err(format!("`{written}` is not a version: use an expression between slashes"));

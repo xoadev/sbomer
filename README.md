@@ -68,15 +68,22 @@ exceptions:
 
 ## Commands
 
+- `sbomer init`: proposes a `sbomer.yaml`, to be edited by hand.
 - `sbomer list`: each component's versions, and the file and line each comes from.
 - `sbomer check`: fails when the versions do not add up, to stop a pull request.
 - `sbomer sbom <component>`: writes the component's SBOM to stdout, in CycloneDX 1.6 JSON.
 
 ```sh
+sbomer init
 sbomer list
 sbomer check
 sbomer sbom server --component-version X.Y.Z > server.cdx.json
 ```
+
+`init` looks at the files git tracks and writes one component per directory with something to
+declare, named after it, and the root's after the repository. It never writes over a file that
+exists, and it says what somebody has to look at. A version written in a script or a Makefile is not
+found: declare it by hand, and group the components by what ships.
 
 What `check` reports, always with its file:
 

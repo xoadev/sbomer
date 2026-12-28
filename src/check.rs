@@ -2,56 +2,14 @@ use crate::config::{Config, Exception, FILE, Field, Reference, Target};
 use crate::dockerfile::{self, Image};
 use crate::problem::{Kind, Problem};
 use crate::reference::{self, Version};
-use crate::{JSON_FORMAT, Outcome};
+use crate::{JSON_FORMAT, Outcome, tracked};
 use indexmap::{IndexMap, IndexSet};
 use regex::Regex;
 use serde_json::json;
-use std::io::ErrorKind;
 use std::path::Path;
-use std::process::Command;
 use std::sync::LazyLock;
 use time::{Date, OffsetDateTime};
 
-const LOCKFILES: [&str; 25] = [
-    ".terraform.lock.hcl",
-    "Cargo.lock",
-    "Gemfile.lock",
-    "Package.resolved",
-    "Pipfile.lock",
-    "Podfile.lock",
-    "bun.lock",
-    "bun.lockb",
-    "composer.lock",
-    "deno.lock",
-    "flake.lock",
-    "go.sum",
-    "gradle.lockfile",
-    "mix.lock",
-    "npm-shrinkwrap.json",
-    "package-lock.json",
-    "packages.lock.json",
-    "pdm.lock",
-    "pixi.lock",
-    "pnpm-lock.yaml",
-    "poetry.lock",
-    "pubspec.lock",
-    "pylock.toml",
-    "uv.lock",
-    "yarn.lock",
-];
-
-const TOOL_FILES: [&str; 8] = [
-    ".node-version",
-    ".nvmrc",
-    ".python-version",
-    ".tool-versions",
-    "codemagic.yaml",
-    "gradle-wrapper.properties",
-    "libs.versions.toml",
-    "rust-toolchain.toml",
-];
-
-static COMPOSE_FILE: LazyLock<Regex> = LazyLock::new(|| pattern(r"^(?:docker-)?compose(?:\.[^/]+)?\.ya?ml$"));
 static MOVING_NAME: LazyLock<Regex> = LazyLock::new(|| pattern(r"^(?:latest|stable|lts)\b"));
 /// Up to four digits: a longer number is a date or a build, which does not move.
 static ONLY_MAJOR: LazyLock<Regex> = LazyLock::new(|| pattern(r"^v?\d{1,4}(?:-\D*)?$"));
@@ -80,7 +38,7 @@ pub fn run(root: &Path, config: &Config, json: bool) -> Result<Outcome, String> 
     Ok(Outcome { stdout, stderr: String::new(), problems: !problems.is_empty() })
 }
 
-fn problems(root: &Path, config: &Config, today: Date) -> Result<Vec<Problem>, String> {
+pub fn problems(root: &Path, config: &Config, today: Date) -> Result<Vec<Problem>, String> {
     let mut problems = Vec::new();
     let mut readings = Vec::new();
     let mut broken = Vec::new();
@@ -218,16 +176,13 @@ fn undeclared(
     broken: &[&Reference],
 ) -> Result<Vec<Problem>, String> {
     let mut problems = Vec::new();
-    for file in tracked_files(root)? {
-        // Still tracked until the deletion is staged.
-        let is_deleted = root.join(&file).symlink_metadata().is_err_and(|error| error.kind() == ErrorKind::NotFound);
+    for file in tracked::files(root)? {
         let is_declared = config.references().any(|reference| reference.file == file);
-        let is_broken = broken.iter().any(|reference| reference.file == file);
-        if is_deleted || is_broken {
+        if broken.iter().any(|reference| reference.file == file) {
             continue;
         }
         if !dockerfile::is_dockerfile(&file) {
-            if !is_declared && carries_versions(&file) {
+            if !is_declared && tracked::carries_versions(&file) {
                 problems.push(undeclared_file(&file, "no component names it"));
             }
             continue;
@@ -280,42 +235,6 @@ fn declares(reading: &Reading, file: &str, images: &[Image], image: &Image) -> b
     }
     let mut positions = reading.versions.iter().flat_map(|version| &version.positions);
     positions.any(|position| position.overlaps(&image.bytes))
-}
-
-fn carries_versions(file: &str) -> bool {
-    let name = file.rsplit('/').next().unwrap_or(file);
-    LOCKFILES.contains(&name) || TOOL_FILES.contains(&name) || COMPOSE_FILE.is_match(name)
-}
-
-/// What git tells a hook about the repository it runs for, which may not be the one to read.
-const GIT_ENVIRONMENT: [&str; 7] = [
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_COMMON_DIR",
-    "GIT_DIR",
-    "GIT_INDEX_FILE",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_PREFIX",
-    "GIT_WORK_TREE",
-];
-
-/// The files git tracks under `root`, relative to it.
-fn tracked_files(root: &Path) -> Result<Vec<String>, String> {
-    let mut git = Command::new("git");
-    git.arg("-C").arg(root).args(["ls-files", "-z"]);
-    for variable in GIT_ENVIRONMENT {
-        git.env_remove(variable);
-    }
-    let output =
-        git.output().map_err(|error| format!("cannot run git, which says what files the repository has: {error}"))?;
-    if !output.status.success() {
-        return Err(format!("git ls-files: {}", String::from_utf8_lossy(&output.stderr).trim()));
-    }
-    let files = output.stdout.split(|byte| *byte == 0).filter(|file| !file.is_empty());
-    let files: Vec<_> = files.map(|file| String::from_utf8_lossy(file).into_owned()).collect();
-    if files.is_empty() {
-        return Err(format!("git tracks no file in {}, so there is nothing to check", root.display()));
-    }
-    Ok(files)
 }
 
 #[cfg(test)]
@@ -372,15 +291,5 @@ mod tests {
         };
         assert_eq!(kinds(day), []);
         assert_eq!(kinds(day.next_day().unwrap()), [Kind::ExpiredException]);
-    }
-
-    #[test]
-    fn files_that_carry_versions_are_known_by_their_name() {
-        for file in ["Cargo.lock", "a/pnpm-lock.yaml", "a/.nvmrc", "compose.yaml", "a/docker-compose.dev.yml"] {
-            assert!(carries_versions(file), "{file}");
-        }
-        for file in ["my-Cargo.lock", "Cargo.toml", "package.json", ".github/workflows/check.yml", "decompose.yaml"] {
-            assert!(!carries_versions(file), "{file}");
-        }
     }
 }

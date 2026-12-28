@@ -3,12 +3,14 @@ mod config;
 mod cyclonedx;
 mod dockerfile;
 mod document;
+mod init;
 mod list;
 mod lockfile;
 mod package;
 mod problem;
 mod reference;
 mod sbom;
+mod tracked;
 
 use clap::builder::NonEmptyStringValueParser;
 use clap::{Args, Parser, Subcommand};
@@ -40,6 +42,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Propose a sbomer.yaml, from the files git tracks, to be edited by hand
+    Init {
+        /// The repository to read
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+    },
     /// Each component's versions, and the file each comes from
     List(Common),
     /// Fail when the versions do not add up: different, unpinned or undeclared
@@ -93,6 +101,7 @@ fn main() -> ExitCode {
 
 fn run(command: &Command) -> Result<Outcome, String> {
     match command {
+        Command::Init { root } => init::run(root),
         Command::List(common) => {
             let config = read_config(&common.root)?;
             Ok(list::run(&common.root, &config, common.json))

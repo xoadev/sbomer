@@ -1,0 +1,177 @@
+mod common;
+
+use common::{git, repository, sbomer, text};
+use std::path::Path;
+use tempfile::TempDir;
+
+fn tracked(files: &[(&str, &str)]) -> TempDir {
+    let root = repository(files);
+    git(root.path(), &["init", "--quiet"]);
+    git(root.path(), &["remote", "add", "origin", "https://git.example/acme/shop.git"]);
+    git(root.path(), &["add", "--all"]);
+    root
+}
+
+const WRAPPER: &str = "distributionUrl=https\\://services.gradle.org/distributions/gradle-7.8.9-bin.zip\n";
+
+const REPOSITORY: [(&str, &str); 7] = [
+    ("rust-toolchain.toml", "[toolchain]\nchannel = \"1.0.1\"\n"),
+    ("server/pnpm-lock.yaml", "lockfileVersion: '9.0'\n"),
+    ("server/Dockerfile", "FROM node:1.2.3 AS build\nFROM gcr.example/base/static:nonroot@sha256:ab\n"),
+    ("server/.nvmrc", "v1.2.3\n"),
+    ("app/codemagic.yaml", "workflows:\n  ios:\n    environment:\n      vars: {A: b}\n      xcode: 4.5.6\n"),
+    ("app/android/gradle/wrapper/gradle-wrapper.properties", WRAPPER),
+    ("tools/Dockerfile", "FROM rust:1.0.1-slim\nCOPY --from=node:1.2.3-slim / /\n"),
+];
+
+/// `REPOSITORY`, with some files changed or added.
+fn with(changes: &[(&str, &str)]) -> TempDir {
+    tracked(&[&REPOSITORY, changes].concat())
+}
+
+/// Runs `init` and gives what it writes, without `components:`.
+#[track_caller]
+fn proposed(root: &Path) -> String {
+    let output = sbomer("init", root, &[]);
+    assert_eq!((text(&output.stderr), output.status.code()), ("", Some(0)));
+    let written = std::fs::read_to_string(root.join("sbomer.yaml")).unwrap();
+    assert!(text(&output.stdout).contains(&written));
+    assert!(text(&output.stdout).contains("- scripts and Makefiles: "));
+    written.strip_prefix("components:\n").unwrap().to_owned()
+}
+
+#[track_caller]
+fn assert_check(root: &Path, expected: &str) {
+    let output = sbomer("check", root, &[]);
+    assert_eq!((text(&output.stdout), text(&output.stderr)), (expected, ""));
+}
+
+#[test]
+fn what_it_writes_leaves_nothing_undeclared_nor_broken() {
+    let root = with(&[]);
+    let expected = r"  shop:
+    - rust: rust-toolchain.toml#toolchain.channel
+  app:
+    - xcode: app/codemagic.yaml#workflows.ios.environment.xcode
+  android:
+    - gradle: app/android/gradle/wrapper/gradle-wrapper.properties#/gradle-(\S+)-(?:bin|all)\.zip/
+  server:
+    - node: server/.nvmrc#/^v?(\d\S*)/
+    - node: server/Dockerfile#node
+    - static: server/Dockerfile#gcr.example/base/static
+    - server/pnpm-lock.yaml
+  tools:
+    - rust: tools/Dockerfile#rust
+    - node: tools/Dockerfile#node
+";
+    assert_eq!(proposed(root.path()), expected);
+    assert_check(root.path(), "no problems\n");
+    assert_eq!(proposed(with(&[]).path()), expected);
+}
+
+#[test]
+fn two_node_versions_are_the_only_problem_even_in_one_dockerfile() {
+    let other = with(&[("tools/Dockerfile", "FROM node:1.2.4\n")]);
+    proposed(other.path());
+    assert_check(
+        other.path(),
+        "different: node: 1.2.3 in server/.nvmrc:1, 1.2.3 in server/Dockerfile:1, 1.2.4 in tools/Dockerfile:1\n",
+    );
+
+    let same = with(&[("tools/Dockerfile", "FROM node:1.2.3-slim AS a\nFROM node:1.2.4-slim AS b\n")]);
+    assert!(proposed(same.path()).contains(r#"node: 'tools/Dockerfile#/FROM node:([^\s"''-]+)\-slim AS a/'"#));
+    assert_check(
+        same.path(),
+        "different: node: 1.2.3 in server/.nvmrc:1, 1.2.3 in server/Dockerfile:1, 1.2.3 in tools/Dockerfile:1, \
+         1.2.4 in tools/Dockerfile:2\n",
+    );
+}
+
+#[test]
+fn it_never_writes_over_a_file() {
+    let root = with(&[]);
+    let path = root.path().join("sbomer.yaml");
+    proposed(root.path());
+    std::fs::write(&path, "mine").unwrap();
+    let output = sbomer("init", root.path(), &[]);
+    assert_eq!((text(&output.stdout), output.status.code()), ("", Some(2)));
+    assert!(text(&output.stderr).contains("init never writes over it"));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine");
+
+    std::fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink("nowhere", &path).unwrap();
+    assert_eq!(sbomer("init", root.path(), &[]).status.code(), Some(2));
+    assert!(!root.path().join("nowhere").exists());
+}
+
+#[test]
+fn the_versions_of_the_other_files_are_pointed_at_too() {
+    let root = tracked(&[
+        (".python-version", "# why\n3.2.1\n"),
+        (".tool-versions", "nodejs 1.2.3\n# why\ngolang 6.5.4\n"),
+        (
+            "compose.yaml",
+            "services:\n  db:\n    image: \"postgres:9.8.7-alpine\"\n  web: {build: .}\n  other:\n    image: a/node:1.2.3\n",
+        ),
+        (
+            "gradle/libs.versions.toml",
+            "[versions]\nkotlin = \"2.3.4\"\nrich = {strictly = \"1.0.0\"}\n[libraries]\na = \"b:c:1.0.0\"\n",
+        ),
+    ]);
+    let expected = r#"  shop:
+    - python: .python-version#/(?m)^([^#\s]\S*)/
+    - node: '.tool-versions#/(?m)^nodejs[ \t]+(\S+)/'
+    - go: '.tool-versions#/(?m)^golang[ \t]+(\S+)/'
+    - postgres: 'compose.yaml#/image: "postgres:([^\s"''-]+)/'
+    - node: 'compose.yaml#/image: a/node:([^\s"'']+)/'
+    - kotlin: gradle/libs.versions.toml#versions.kotlin
+"#;
+    assert_eq!(proposed(root.path()), expected);
+    assert_check(root.path(), "no problems\n");
+    std::fs::remove_file(root.path().join("sbomer.yaml")).unwrap();
+    let output = sbomer("init", root.path(), &[]);
+    let printed = text(&output.stdout);
+    assert!(printed.contains("- gradle/libs.versions.toml: no field points at the version of `rich`\n"), "{printed}");
+    assert!(printed.contains("- gradle/libs.versions.toml: the versions written outside `[versions]`"), "{printed}");
+}
+
+#[test]
+fn what_cannot_be_pointed_at_goes_in_whole_and_is_said() {
+    let root = tracked(&[("compose.yaml", "services: {web: {build: .}}\n"), ("a b/.nvmrc", "\n")]);
+    let output = sbomer("init", root.path(), &[]);
+    let printed = text(&output.stdout);
+    assert!(printed.contains("  shop:\n    - compose.yaml\n  'a b':\n    - 'a b/.nvmrc'\n"), "{printed}");
+    assert!(printed.contains("- compose.yaml: it goes in whole"), "{printed}");
+    assert_check(root.path(), "no problems\n");
+}
+
+#[test]
+fn two_things_do_not_share_a_name() {
+    let root = tracked(&[
+        ("Cargo.lock", ""),
+        ("shop/yarn.lock", ""),
+        ("a/web/yarn.lock", ""),
+        ("b/web/Dockerfile", "FROM one.example/base:1.0.0\nFROM two.example/base:2.0.0\n"),
+    ]);
+    let expected = "  shop:
+    - Cargo.lock
+  a/web:
+    - a/web/yarn.lock
+  b/web:
+    - one.example/base: b/web/Dockerfile#one.example/base
+    - two.example/base: b/web/Dockerfile#two.example/base
+  ./shop:
+    - shop/yarn.lock
+";
+    assert_eq!(proposed(root.path()), expected);
+    assert_check(root.path(), "no problems\n");
+}
+
+#[test]
+fn with_nothing_to_declare_it_writes_nothing() {
+    let root = tracked(&[("README.md", "")]);
+    let output = sbomer("init", root.path(), &[]);
+    assert!(text(&output.stderr).contains("git tracks nothing to declare"));
+    assert_eq!(output.status.code(), Some(2));
+    assert!(!root.path().join("sbomer.yaml").exists());
+}

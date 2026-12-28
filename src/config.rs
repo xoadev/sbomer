@@ -174,6 +174,16 @@ fn reference(entry: Entry, line: u64) -> Result<Reference, String> {
     }
 }
 
+impl Reference {
+    pub fn lockfile(file: &str) -> Result<Self, String> {
+        reference(Entry::Lockfile(file.to_owned()), 0)
+    }
+
+    pub fn version(name: &str, file: &str, field: &str) -> Result<Self, String> {
+        reference(Entry::Version(IndexMap::from([(name.to_owned(), format!("{file}#{field}"))])), 0)
+    }
+}
+
 fn inside_root(file: String) -> Result<String, String> {
     if !file.is_empty() && Path::new(&file).components().all(|part| matches!(part, PathPart::Normal(_))) {
         Ok(file)

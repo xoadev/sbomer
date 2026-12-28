@@ -1,6 +1,6 @@
 mod common;
 
-use common::{repository, sbomer, text};
+use common::{git, repository, sbomer, text};
 use serde_json::{Value, json};
 use std::path::Path;
 use std::process::Command;
@@ -33,10 +33,6 @@ fn with(changes: &[(&str, &str)]) -> TempDir {
     git(root.path(), &["init", "--quiet"]);
     git(root.path(), &["add", "--all"]);
     root
-}
-
-fn git(root: &Path, arguments: &[&str]) {
-    assert!(Command::new("git").arg("-C").arg(root).args(arguments).status().unwrap().success());
 }
 
 /// The kind, the name, the files and the versions of each problem.
