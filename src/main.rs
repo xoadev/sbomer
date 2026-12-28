@@ -1,3 +1,4 @@
+mod check;
 mod config;
 mod dockerfile;
 mod document;
@@ -14,6 +15,9 @@ const VERSION: &str = match option_env!("SBOMER_VERSION") {
     Some(version) => version,
     None => "dev",
 };
+
+/// Of what `--json` prints: it changes only when something is renamed or removed.
+const JSON_FORMAT: u32 = 1;
 
 const PROBLEMS_FOUND: u8 = 1;
 const WRONG_USAGE: u8 = 2;
@@ -32,6 +36,8 @@ struct Cli {
 enum Command {
     /// Each component's versions, and the file each comes from
     List(Common),
+    /// Fail when the versions do not add up: different, unpinned or undeclared
+    Check(Common),
 }
 
 #[derive(Args)]
@@ -73,6 +79,10 @@ fn run(command: &Command) -> Result<Outcome, String> {
         Command::List(common) => {
             let config = read_config(&common.root)?;
             Ok(list::run(&common.root, &config, common.json))
+        }
+        Command::Check(common) => {
+            let config = read_config(&common.root)?;
+            check::run(&common.root, &config, common.json)
         }
     }
 }

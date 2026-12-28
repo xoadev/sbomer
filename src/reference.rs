@@ -117,21 +117,17 @@ fn plain(text: &str, mut bytes: Range<usize>) -> Result<Found, String> {
     Ok((value.to_owned(), bytes))
 }
 
-/// `name` in full, or else the last part of only one image's name.
+/// The image `name` stands for, which can only be one, as many times as the file takes it.
 fn image(text: &str, name: &str) -> Result<Vec<Found>, String> {
     let images = dockerfile::images(text);
-    let is_full = images.iter().any(|image| image.name == name);
-    let matching: Vec<_> = images
-        .into_iter()
-        .filter(|image| if is_full { image.name == name } else { image.name.rsplit('/').next() == Some(name) })
-        .collect();
+    let matching = dockerfile::named(&images, name);
     if let Some(other) = matching.iter().find(|image| image.name != matching[0].name) {
         return Err(format!("it is short for `{}` and `{}`: write the one it is", matching[0].name, other.name));
     }
     if matching.is_empty() {
         return Err(format!("the file has no image `{name}`"));
     }
-    Ok(matching.into_iter().map(|image| (image.version, image.bytes)).collect())
+    Ok(matching.into_iter().map(|image| (image.version.clone(), image.bytes.clone())).collect())
 }
 
 fn variable(text: &str, name: &str) -> Result<Vec<Found>, String> {

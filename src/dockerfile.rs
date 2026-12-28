@@ -36,6 +36,16 @@ pub struct Image {
     pub bytes: Range<usize>,
 }
 
+/// The images a name stands for: those with that full name, or else those whose last part it is.
+pub fn named<'images>(images: &'images [Image], name: &str) -> Vec<&'images Image> {
+    let full: Vec<_> = images.iter().filter(|image| image.name == name).collect();
+    if full.is_empty() {
+        images.iter().filter(|image| image.name.rsplit('/').next() == Some(name)).collect()
+    } else {
+        full
+    }
+}
+
 /// Every image from outside, in order: the bases of the stages, and what is copied or mounted from an image. A variable
 /// with no default before the first FROM stays as it is written.
 pub fn images(text: &str) -> Vec<Image> {

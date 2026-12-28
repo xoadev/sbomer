@@ -1,6 +1,9 @@
+mod common;
+
+use common::{repository, sbomer, text};
 use serde_json::{Value, json};
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Output;
 use tempfile::TempDir;
 
 const CONFIG: &str = r"components:
@@ -16,16 +19,6 @@ const CONFIG: &str = r"components:
     - pnpm: tools/setup.sh#PNPM_VERSION
 ";
 
-fn repository(files: &[(&str, &str)]) -> TempDir {
-    let root = tempfile::tempdir().unwrap();
-    for (file, text) in files {
-        let path = root.path().join(file);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, text).unwrap();
-    }
-    root
-}
-
 fn example() -> TempDir {
     repository(&[
         ("sbomer.yaml", CONFIG),
@@ -39,11 +32,7 @@ fn example() -> TempDir {
 }
 
 fn list(root: &Path, arguments: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_sbomer")).arg("list").arg("--root").arg(root).args(arguments).output().unwrap()
-}
-
-fn text(bytes: &[u8]) -> &str {
-    std::str::from_utf8(bytes).unwrap()
+    sbomer("list", root, arguments)
 }
 
 #[test]

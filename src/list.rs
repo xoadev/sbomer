@@ -1,13 +1,10 @@
-use crate::Outcome;
-use crate::config::{Config, FILE, Reference, Target};
-use crate::problem::{Kind, Problem};
+use crate::config::{Config, Target};
+use crate::problem::Problem;
 use crate::reference::{self, Position, Version};
+use crate::{JSON_FORMAT, Outcome};
 use serde::Serialize;
 use std::fmt::Write;
 use std::path::Path;
-
-/// Of the JSON: what reads it checks it, and it changes only when something is renamed or removed.
-const FORMAT: u32 = 1;
 
 #[derive(Serialize)]
 struct Listing {
@@ -43,12 +40,12 @@ pub fn run(root: &Path, config: &Config, json: bool) -> Outcome {
 }
 
 fn listing(root: &Path, config: &Config) -> Listing {
-    let mut listing = Listing { format: FORMAT, components: Vec::new(), problems: Vec::new() };
+    let mut listing = Listing { format: JSON_FORMAT, components: Vec::new(), problems: Vec::new() };
     for component in &config.components {
         let mut listed = Component { name: component.name.clone(), lockfiles: Vec::new(), versions: Vec::new() };
         for reference in &component.references {
             match (reference::read(root, reference), &reference.target) {
-                (Err(reason), _) => listing.problems.push(broken(reference, &reason)),
+                (Err(reason), _) => listing.problems.push(Problem::broken(reference, &reason)),
                 (Ok(_), Target::Lockfile) => listed.lockfiles.push(reference.file.clone()),
                 (Ok(versions), Target::Version { name, .. }) => {
                     listed.versions.extend(versions.into_iter().map(|Version { text, positions }| Row {
@@ -63,16 +60,6 @@ fn listing(root: &Path, config: &Config) -> Listing {
         listing.components.push(listed);
     }
     listing
-}
-
-fn broken(reference: &Reference, reason: &str) -> Problem {
-    Problem {
-        kind: Kind::BrokenReference,
-        name: reference.name().to_owned(),
-        files: vec![reference.file.clone()],
-        versions: Vec::new(),
-        message: format!("{reference} ({FILE}:{}): {reason}", reference.line),
-    }
 }
 
 impl Listing {

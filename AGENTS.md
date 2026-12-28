@@ -9,7 +9,8 @@ A command-line tool that reads the versions a repository declares, through its `
 
 ## Rules
 
-- **No command opens the network**, and none runs another tool to read a lockfile.
+- **No command opens the network**, and none runs another tool, but `check`, which asks git for
+  the files it tracks.
 - **Every version read keeps its file and its position** (`src/reference.rs`), so that it can be
   changed without reformatting the file. Tests check that the position holds exactly the version.
 - **A new dependency builds for both musl targets without a C compiler**:

@@ -41,9 +41,33 @@ A path is split at its dots, so a key with a dot in it needs an expression. An e
 the syntax of Rust's [`regex`](https://docs.rs/regex/latest/regex/#syntax). In YAML, quote a
 reference that has a `:` or a `#` beside a space.
 
+### Exceptions
+
+A name whose versions differ on purpose, until a day that is still included:
+
+```yaml
+exceptions:
+  - name: node
+    until: YYYY-MM-DD
+    reason: The server waits for the platform's next runtime.
+```
+
 ## Commands
 
 - `sbomer list`: each component's versions, and the file and line each comes from.
+- `sbomer check`: fails when the versions do not add up, to stop a pull request.
+
+What `check` reports, always with its file:
+
+- **Different**: a name has different versions in two references.
+- **Unpinned**: a version that moves: empty, a name with no number (`latest`, `stable`, `lts`), a
+  range, or only the major. An image with a digest is pinned.
+- **Undeclared**: a file git tracks that carries versions and that no component names: a lockfile, a
+  Dockerfile, an image inside a declared one, or a file that pins a tool (`.nvmrc`,
+  `rust-toolchain.toml`, a compose file…). `src/check.rs` has them all. Workflows and manifests with
+  a lockfile are not looked at, and a version in a script or a Makefile counts only when declared.
+- **Broken reference**, as in `list`.
+- **An exception** that has expired, or whose versions no longer differ.
 
 `--root <dir>` reads another repository than the current directory, and `--json` prints JSON, whose
 `format` changes when something in it is renamed or removed.

@@ -6,14 +6,34 @@ use indexmap::IndexMap;
 use regex::Regex;
 use serde::Deserialize;
 use serde_saphyr::Spanned;
+use std::collections::HashSet;
 use std::fmt;
 use std::path::{Component as PathPart, Path};
+use time::Date;
+use time::macros::format_description;
 
 pub const FILE: &str = "sbomer.yaml";
 
 #[derive(Debug)]
 pub struct Config {
     pub components: Vec<Component>,
+    pub exceptions: Vec<Exception>,
+}
+
+impl Config {
+    pub fn references(&self) -> impl Iterator<Item = &Reference> {
+        self.components.iter().flat_map(|component| &component.references)
+    }
+}
+
+/// A name whose versions differ on purpose, until a day that is still included.
+#[derive(Debug)]
+pub struct Exception {
+    pub name: String,
+    pub until: Date,
+    pub reason: String,
+    /// Its line in `sbomer.yaml`.
+    pub line: u64,
 }
 
 #[derive(Debug)]
@@ -83,6 +103,16 @@ impl fmt::Display for Field {
 #[serde(deny_unknown_fields)]
 struct Document {
     components: IndexMap<String, Vec<Spanned<Entry>>>,
+    #[serde(default)]
+    exceptions: Vec<Spanned<ExceptionEntry>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExceptionEntry {
+    name: String,
+    until: String,
+    reason: String,
 }
 
 #[derive(Deserialize)]
@@ -102,7 +132,22 @@ pub fn parse(text: &str) -> Result<Config, String> {
         });
         components.push(Component { name, references: references.collect::<Result<_, _>>()? });
     }
-    Ok(Config { components })
+    Ok(Config { components, exceptions: exceptions(document.exceptions)? })
+}
+
+fn exceptions(entries: Vec<Spanned<ExceptionEntry>>) -> Result<Vec<Exception>, String> {
+    let mut names = HashSet::new();
+    let exceptions = entries.into_iter().map(|entry| {
+        let line = entry.referenced.line();
+        let ExceptionEntry { name, until, reason } = entry.value;
+        if !names.insert(name.clone()) {
+            return Err(format!("line {line}: `{name}` already has an exception"));
+        }
+        let until = Date::parse(&until, format_description!("[year]-[month]-[day]"))
+            .map_err(|_| format!("line {line}: `until: {until}` is not a date: write it as YYYY-MM-DD"))?;
+        Ok(Exception { name, until, reason, line })
+    });
+    exceptions.collect()
 }
 
 fn reference(entry: Entry, line: u64) -> Result<Reference, String> {
@@ -177,6 +222,16 @@ mod tests {
         assert!(error("components:\n  web:\n    - node: a#b\n      pnpm: a#b\n").contains("one name"));
         assert!(error("components:\n  web:\n    - [a]\n").contains("a reference is a lockfile, or `name: file#field`"));
         assert!(error("component: {}\n").contains("component"));
+    }
+
+    #[test]
+    fn an_exception_needs_a_name_of_its_own_a_date_and_a_reason() {
+        let with = |exceptions: &str| parse(&format!("components: {{}}\nexceptions:\n{exceptions}"));
+        let node = "  - {name: node, until: 2027-06-30, reason: why}\n";
+        assert_eq!(with(node).unwrap().exceptions[0].until, time::macros::date!(2027 - 06 - 30));
+        assert!(with(&node.repeat(2)).unwrap_err().contains("line 4: `node` already has an exception"));
+        assert!(with("  - {name: node, until: 2027-02-30, reason: why}\n").unwrap_err().contains("is not a date"));
+        assert!(with("  - {name: node, until: 2027-06-30}\n").unwrap_err().contains("reason"));
     }
 
     #[test]
