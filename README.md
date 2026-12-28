@@ -198,15 +198,21 @@ path that ends like the one it has there, `lib/apk/db/installed`:
 
 ```sh
 docker build --target ssh --tag ssh-stage .
+container=$(docker create ssh-stage)
 mkdir -p build/ssh/lib/apk/db
-docker run --rm --entrypoint cat ssh-stage /lib/apk/db/installed > build/ssh/lib/apk/db/installed
+docker cp "$container:/lib/apk/db/installed" build/ssh/lib/apk/db/installed
+docker rm "$container"
+docker rmi ssh-stage
 sbomer sbom server --add build/ssh/lib/apk/db/installed
 ```
 
 Take it out of the stage that runs `apk add`, not of the last one when that only copies some files
-from it. With several stages like that, add one list for each. All the packages of a list are
-`required`, those of the base image included, since it does not say which files end in the last
-stage.
+from it. The warning of an `apk add` goes away with a list that has every package it names; one that
+the same `RUN` deletes afterwards gives none. All the packages of a list are `required`, those of
+the base image included, since it does not say which files end in the last stage.
+
+The component still says that it is incomplete: the list does not say which packages were asked for,
+nor does anything say what else is in the base image.
 
 ### Options
 

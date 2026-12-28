@@ -5,12 +5,16 @@
 use crate::address;
 use crate::package::{self, Identity, Kind, Package, Packages, Relations};
 use regex::Regex;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::LazyLock;
 
 /// What says which distribution it is: a package that only that one has.
-const VENDORS: [(&str, &str); 3] =
-    [("wolfi-baselayout", "wolfi"), ("chainguard-baselayout", "chainguard"), ("alpine-baselayout", "alpine")];
+const VENDORS: [(&str, &str); 4] = [
+    ("wolfi-baselayout", "wolfi"),
+    ("chainguard-baselayout", "chainguard"),
+    ("alpine-baselayout", "alpine"),
+    (RELEASE, "alpine"),
+];
 const DEFAULT_VENDOR: &str = "alpine";
 /// Its version is the distribution's.
 const RELEASE: &str = "alpine-release";
@@ -18,6 +22,10 @@ const RELEASE: &str = "alpine-release";
 /// The fields of a package's files, and those that say nothing for an SBOM. `apk` ignores the ones in lower case that
 /// it does not know, and refuses the ones in capitals.
 const OTHER_FIELDS: &str = "CFIMRSTUZ";
+/// Those that a package has for each of its files, or directories. Any other one is only once.
+const REPEATED_FIELDS: &str = "FMRZa";
+/// What `apk` writes of the package that `apk add --virtual` makes up to name others together.
+const VIRTUAL: &str = "T:virtual meta package";
 
 static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9._+~-]+$").expect("a fixed expression"));
 
@@ -29,6 +37,14 @@ struct Installed<'text> {
     license: Option<&'text str>,
     needs: Vec<&'text str>,
     provides: Vec<&'text str>,
+    is_virtual: bool,
+}
+
+/// What the packages of a list are called, and what they provide.
+pub fn names(text: &str) -> Result<HashSet<String>, String> {
+    let installed = parse(text)?;
+    let names = installed.iter().flat_map(|package| package.provides.iter().chain([&package.name]));
+    Ok(names.map(|name| without_version(name).to_owned()).collect())
 }
 
 pub fn read(text: &str, packages: &mut Packages) -> Result<(), String> {
@@ -37,8 +53,13 @@ pub fn read(text: &str, packages: &mut Packages) -> Result<(), String> {
         return Err("it has no packages".to_owned());
     }
     let named = |name: &str| installed.iter().find(|package| package.name == name);
-    let vendor =
-        VENDORS.into_iter().find(|(package, _)| named(package).is_some()).map_or(DEFAULT_VENDOR, |vendor| vendor.1);
+    let vendor = VENDORS.into_iter().find(|(package, _)| named(package).is_some()).map(|(_, vendor)| vendor);
+    let vendor = vendor.unwrap_or_else(|| {
+        packages
+            .warnings
+            .push("nothing in it says which distribution it is of, and it is taken as Alpine's".to_owned());
+        DEFAULT_VENDOR
+    });
     let release = named(RELEASE).map(|package| package.version.split("-r").next().unwrap_or_default());
     let distribution = release.map(|release| format!("{vendor}-{release}"));
     let purl = |package: &Installed| {
@@ -86,19 +107,28 @@ fn without_version(asked: &str) -> &str {
 fn parse(text: &str) -> Result<Vec<Installed<'_>>, String> {
     let mut installed = Vec::new();
     let mut package: Option<Installed> = None;
+    let mut seen = HashSet::new();
     for (index, line) in text.lines().chain([""]).enumerate() {
         if line.is_empty() {
+            seen.clear();
             if let Some(package) = package.take() {
                 if package.name.is_empty() || package.version.is_empty() {
                     return Err(format!("the package that ends in line {index} has no name or no version"));
                 }
-                installed.push(package);
+                if !package.is_virtual {
+                    installed.push(package);
+                }
             }
             continue;
         }
         let unknown = || format!("sbomer does not know the format of its line {}", index + 1);
         let (field, value) = line.split_once(':').ok_or_else(unknown)?;
+        // Two packages with no empty line between them would come out as one.
+        if !REPEATED_FIELDS.contains(field) && !seen.insert(field) {
+            return Err(unknown());
+        }
         let package = package.get_or_insert_default();
+        package.is_virtual |= line == VIRTUAL;
         let word = || Some(value).filter(|value| WORD.is_match(value)).ok_or_else(unknown);
         match field {
             "P" => package.name = word()?,
@@ -192,10 +222,19 @@ p:either
     }
 
     #[test]
+    fn the_package_that_only_names_others_is_not_one() {
+        let text = format!("P:.deps\nV:20260102.030405\nA:noarch\nT:virtual meta package\nD:shell\n\n{INSTALLED}");
+        assert_eq!(read(&text).unwrap().iter().count(), read(INSTALLED).unwrap().iter().count());
+    }
+
+    #[test]
     fn another_distribution_is_said_and_one_without_its_release_too() {
         let wolfi = read(&INSTALLED.replace("alpine-", "wolfi-")).unwrap();
         assert_eq!(wolfi.iter().next().unwrap().purl, "pkg:apk/wolfi/libc@1.2.5_git2024-r0?arch=x86_64");
-        assert_eq!(read("P:a\nV:1-r0\n").unwrap().iter().next().unwrap().purl, "pkg:apk/alpine/a@1-r0");
+        assert!(wolfi.warnings.is_empty());
+        let unknown = read("P:a\nV:1-r0\n").unwrap();
+        assert_eq!(unknown.iter().next().unwrap().purl, "pkg:apk/alpine/a@1-r0");
+        assert_eq!(unknown.warnings.len(), 1);
     }
 
     #[test]
@@ -207,6 +246,9 @@ p:either
             ("F:etc\n", "the package that ends in line 1 has no name or no version"),
             ("P:a\nV:1-r0\nQ:new\n", "sbomer does not know the format of its line 3"),
             ("P:a\nV:1-r0\nnothing\n", "sbomer does not know the format of its line 3"),
+            ("P:a\nV:1-r0\nD:b\nD:c\n", "sbomer does not know the format of its line 4"),
+            ("C:Q1=\nP:a\nV:1-r0\nC:Q1=\nP:b\nV:1-r0\n", "sbomer does not know the format of its line 4"),
+            ("T:virtual meta package\nP:.deps\nV:1\n", "it has no packages"),
             ("P:a b\nV:1-r0\n", "sbomer does not know the format of its line 1"),
         ] {
             assert_eq!(read(text).err().as_deref(), Some(reason), "{text:?}");

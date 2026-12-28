@@ -83,13 +83,18 @@ fn packages(root: &Path, component: &Component, added: &[PathBuf]) -> Result<(Pa
     let named = named(&readings);
     let mut images: BTreeMap<&str, Dockerfile> = BTreeMap::new();
     let mut with_packages = HashSet::new();
-    let mut alpine_lists = 0;
+    let mut alpine_lists = Vec::new();
     let mut read_lockfile = |file: &str, text: &str, packages: &mut Packages| {
         let mut own = Packages::default();
         lockfile::read(file, text, &named, &mut own)?;
         if !own.is_empty() {
             with_packages.insert(tracked::name(file).to_owned());
-            alpine_lists += usize::from(lockfile::is_alpine_list(file));
+        }
+        if lockfile::is_alpine_list(file) {
+            alpine_lists.push(lockfile::alpine::names(text)?);
+        }
+        for warning in &mut own.warnings {
+            *warning = format!("sbomer: warning: {file}: {warning}\n");
         }
         packages.merge(own)
     };
@@ -118,10 +123,8 @@ fn packages(root: &Path, component: &Component, added: &[PathBuf]) -> Result<(Pa
     }
     let mut warnings = String::new();
     let mut installs = Vec::new();
-    let mut alpine_stages = 0;
     for (file, dockerfile) in images {
         installs.extend(dockerfile.installs.into_iter().map(|install| (file, install)));
-        alpine_stages += dockerfile.alpine_stages;
         if let Err(error) = dockerfile.images.iter().try_for_each(|image| add_image(image, &mut packages)) {
             errors += &format!("sbomer: {file}: {error}\n");
         }
@@ -133,24 +136,28 @@ fn packages(root: &Path, component: &Component, added: &[PathBuf]) -> Result<(Pa
             errors += &format!("sbomer: {}: {error}\n", file.display());
         }
     }
-    warnings += &without_installed(&installs, alpine_stages, alpine_lists);
+    warnings += &without_installed(&installs, &alpine_lists);
     warnings += &without_native_libraries(component, added, &with_packages);
     packages.direct_is_partial |= !warnings.is_empty();
+    warnings.insert_str(0, &packages.warnings.concat());
     if errors.is_empty() { Ok((packages, warnings)) } else { Err(errors) }
 }
 
-/// A warning for each place where a Dockerfile installs packages that are not in the SBOM. Alpine's are when there is a
-/// list for each stage that installs some.
-fn without_installed(installs: &[(&str, Install)], alpine_stages: usize, alpine_lists: usize) -> String {
-    let warning = |(file, Install { line, command }): &(&str, Install)| {
-        let is_alpine = command == ALPINE_INSTALL;
-        let how = match (is_alpine, alpine_stages) {
-            (true, _) if alpine_lists >= alpine_stages => return None,
-            (true, 1) => format!(": add the {ALPINE_LIST} of its stage with --add"),
-            (true, stages) => {
-                format!(": add the {ALPINE_LIST} of each of the {stages} stages that install some with --add")
-            }
-            _ => String::new(),
+/// A warning for each place where a Dockerfile installs packages that are not in the SBOM. Alpine's are when one of its
+/// lists has every package that the place names.
+fn without_installed(installs: &[(&str, Install)], alpine_lists: &[HashSet<String>]) -> String {
+    let warning = |(file, Install { line, command, names, variables }): &(&str, Install)| {
+        let has_all = |list: &HashSet<String>| names.iter().all(|name| list.contains(name));
+        let how = if command != ALPINE_INSTALL {
+            String::new()
+        } else if !variables.is_empty() {
+            format!(": what {} is cannot be known, and no list takes this warning away", variables.join(" "))
+        } else if alpine_lists.is_empty() {
+            format!(": add the {ALPINE_LIST} of its stage with --add")
+        } else if alpine_lists.iter().any(has_all) {
+            return None;
+        } else {
+            format!(": add the {ALPINE_LIST} of its stage with --add, since no list has {}", names.join(" "))
         };
         Some(format!(
             "sbomer: warning: {file}:{line}: what `{command}` installs is not in the SBOM, which says that it is \

@@ -456,7 +456,7 @@ fn the_list_of_alpine_takes_away_only_the_warning_of_what_it_has() {
     let dockerfile = "FROM alpine:1.2.3 AS ssh\nRUN apk add openssh\nFROM debian:4.5.6 AS deb\nRUN apt-get install x\n\
                       FROM alpine:1.2.3\nCOPY --from=ssh /ssh /ssh\nCOPY --from=deb /x /x\n";
     let config = "components:\n  a:\n    - alpine: Dockerfile#alpine\n";
-    let installed = "P:openssh\nV:9.9_p2-r0\nA:x86_64\nL:custom\nD:musl\n\nP:musl\nV:1.2.5-r0\nA:x86_64\nL:MIT\n\n";
+    let installed = "P:alpine-release\nV:1.2.3-r0\n\nP:openssh\nV:9.9_p2-r0\nA:x86_64\nL:custom\nD:musl\n\nP:musl\nV:1.2.5-r0\nA:x86_64\nL:MIT\n\n";
     let list = "ssh/lib/apk/db/installed";
     let root = repository(&[
         ("sbomer.yaml", config),
@@ -476,7 +476,7 @@ fn the_list_of_alpine_takes_away_only_the_warning_of_what_it_has() {
         components.find(|component| component["name"] == name).unwrap().clone()
     };
     let openssh = found("openssh");
-    assert_eq!(openssh["purl"], "pkg:apk/alpine/openssh@9.9_p2-r0?arch=x86_64");
+    assert_eq!(openssh["purl"], "pkg:apk/alpine/openssh@9.9_p2-r0?arch=x86_64&distro=alpine-1.2.3");
     assert_eq!(
         (&openssh["scope"], &openssh["licenses"]),
         (&json!("required"), &json!([{"license": {"name": "custom"}}]))
@@ -485,6 +485,44 @@ fn the_list_of_alpine_takes_away_only_the_warning_of_what_it_has() {
     assert_eq!(document["compositions"][0]["dependencies"][0], "a");
 
     assert_fails(&added("empty/lib/apk/db/installed"), 1, "empty/lib/apk/db/installed: it has no packages");
+}
+
+#[test]
+fn the_warning_of_an_apk_add_needs_a_list_with_all_that_it_names() {
+    let run = |packages: &str, lists: &[&str]| {
+        let dockerfile = format!("FROM alpine:1.2.3\nRUN apk add {packages}\n");
+        let lists: Vec<_> = lists
+            .iter()
+            .enumerate()
+            .map(|(index, names)| {
+                let list = names.split(' ').map(|name| format!("P:{name}\nV:1-r0\n\n")).collect::<String>();
+                (format!("{index}/lib/apk/db/installed"), format!("P:alpine-release\nV:1.2.3-r0\np:cmd:x=1\n\n{list}"))
+            })
+            .collect();
+        let config = "components:\n  a:\n    - alpine: Dockerfile#alpine\n";
+        let mut files = vec![("sbomer.yaml", config), ("Dockerfile", dockerfile.as_str())];
+        files.extend(lists.iter().map(|(file, list)| (file.as_str(), list.as_str())));
+        let root = repository(&files);
+        let added = lists.iter().map(|(file, _)| root.path().join(file).to_str().unwrap().to_owned());
+        let added: Vec<_> = added.flat_map(|file| ["--add".to_owned(), file]).collect();
+        let arguments: Vec<_> = ["a"].into_iter().chain(added.iter().map(String::as_str)).collect();
+        let output = sbomer("sbom", root.path(), &arguments);
+        assert_eq!(output.status.code(), Some(0));
+        text(&output.stderr).to_owned()
+    };
+    assert_eq!(run("openssh curl=1-r0 cmd:x", &["other", "openssh curl"]), "");
+    for lists in [&["other"][..], &["openssh", "openssh"], &["openssh", "curl"]] {
+        assert!(run("openssh curl", lists).ends_with("since no list has openssh curl\n"), "{lists:?}");
+    }
+    assert!(
+        run("openssh $MORE", &["openssh"])
+            .ends_with("what $MORE is cannot be known, and no list takes this warning away\n")
+    );
+
+    let alone = repository(&[("sbomer.yaml", "components:\n  a: []\n"), ("lib/apk/db/installed", "P:musl\nV:1-r0\n")]);
+    let list = alone.path().join("lib/apk/db/installed");
+    let output = sbomer("sbom", alone.path(), &["a", "--add", list.to_str().unwrap()]);
+    assert!(text(&output.stderr).contains("nothing in it says which distribution it is of"));
 }
 
 #[test]

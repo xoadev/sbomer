@@ -14,6 +14,11 @@ static COPY_FROM: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?i)^(?:COPY|ADD)
 static MOUNT_FROM: LazyLock<Regex> = LazyLock::new(|| pattern(r"--mount=(?:\S*,)?from=([^\s,]+)"));
 /// A whole word: `<<<` is a string for the command, and the `<<` of `$((1<<2))` is inside a word.
 static HEREDOC: LazyLock<Regex> = LazyLock::new(|| pattern(r#"^\d*<<(-?)["']?([^<"']+)["']?$"#));
+static DELETE: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?:^|[\s;&|(/])apk\s(?:[^;&|\n]*?\s)?del\s"));
+/// `>`, and the file is the next word.
+static REDIRECTION: LazyLock<Regex> = LazyLock::new(|| pattern(r"^\d*(?:>{1,2}|<)$"));
+/// `2>/dev/null`.
+static REDIRECTED: LazyLock<Regex> = LazyLock::new(|| pattern(r"^\d*[<>]"));
 static RUN: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?i)^RUN\s"));
 /// A system's package manager as a command, and its verb as a word of the same command, whatever is between them. The
 /// commas and the quotes are those of the exec form.
@@ -81,9 +86,6 @@ pub struct Dockerfile {
     pub images: Vec<Image>,
     /// Where a stage that ends in the image installs packages of its system, which only the build knows.
     pub installs: Vec<Install>,
-    /// How many lists of Alpine's packages have all that `ALPINE_INSTALL` installs in those stages: a stage has what the
-    /// one it starts from installs.
-    pub alpine_stages: usize,
 }
 
 pub const ALPINE_INSTALL: &str = "apk add";
@@ -92,6 +94,10 @@ pub struct Install {
     pub line: usize,
     /// `apk add`.
     pub command: String,
+    /// The packages that it names, for `ALPINE_INSTALL`, without their versions.
+    pub names: Vec<String>,
+    /// The words that only the build can tell the packages of.
+    pub variables: Vec<String>,
 }
 
 /// The images a name stands for: those with that full name, or else those whose last part it is.
@@ -154,15 +160,23 @@ pub fn read(text: &str) -> Dockerfile {
             for (part, start) in [(instruction.as_str(), start), (&text[heredocs.clone()], heredocs.start)] {
                 let shell = without_comments(part);
                 let found = INSTALL.captures_iter(&shell).filter(|_| RUN.is_match(&instruction));
-                installs.extend(found.zip(std::iter::repeat(current)).map(|(command, stage)| {
-                    let at = start + command.get(1).or(command.get(3)).map_or(0, |tool| tool.start());
-                    let line = text[..at].matches('\n').count() + 1;
-                    let (tool, verb) = [(1, 2), (3, 4)]
-                        .into_iter()
-                        .find_map(|(tool, verb)| Some((command.get(tool)?.as_str(), command.get(verb)?.as_str())))
-                        .expect("one of the two forms always matches");
-                    (stage, Install { line, command: format!("{tool} {verb}") })
-                }));
+                for command in found {
+                    let tool = command.get(1).or(command.get(3)).expect("one of the tools always matches");
+                    let verb = command.get(2).or(command.get(4)).expect("a tool has its verb");
+                    let line = text[..start + tool.start()].matches('\n').count() + 1;
+                    let install = Install {
+                        line,
+                        command: format!("{} {}", tool.as_str(), verb.as_str()),
+                        names: Vec::new(),
+                        variables: Vec::new(),
+                    };
+                    let install = if install.command == ALPINE_INSTALL {
+                        AlpineCommand::parse(&shell[tool.end()..], "add").install(install, &shell[verb.end()..])
+                    } else {
+                        Some(install)
+                    };
+                    installs.extend(install.map(|install| (current, install)));
+                }
             }
         }
     }
@@ -170,14 +184,77 @@ pub fn read(text: &str) -> Dockerfile {
     for (image, stage) in images.iter_mut().zip(stage_of) {
         image.ships = stage.is_some_and(|stage| shipping.contains(&stage));
     }
-    let with_alpine: HashSet<usize> = installs
-        .iter()
-        .filter(|(_, install)| install.command == ALPINE_INSTALL)
-        .filter_map(|(stage, _)| *stage)
-        .collect();
-    let alpine_stages = alpine_stages(&stages, &shipping, &with_alpine);
     let installs = installs.into_iter().filter(|(stage, _)| stage.is_some_and(|stage| shipping.contains(&stage)));
-    Dockerfile { images, installs: installs.map(|(_, install)| install).collect(), alpine_stages }
+    Dockerfile { images, installs: installs.map(|(_, install)| install).collect() }
+}
+
+/// An `apk add` or an `apk del`.
+#[derive(Default)]
+struct AlpineCommand {
+    /// Its words that are neither options nor files.
+    names: Vec<String>,
+    /// The name that `add` gives to all of them.
+    group: Option<String>,
+}
+
+impl AlpineCommand {
+    /// The options whose value is the next word.
+    const WITH_VALUE: [&str; 14] = [
+        "-X",
+        "--repository",
+        "-p",
+        "--root",
+        "-t",
+        "--virtual",
+        "--arch",
+        "--cache-dir",
+        "--cache-max-age",
+        "--keys-dir",
+        "--progress-fd",
+        "--repositories-file",
+        "--timeout",
+        "--wait",
+    ];
+
+    /// From what follows `apk`, up to the end of the command.
+    fn parse(shell: &str, verb: &str) -> Self {
+        let command = shell.split([';', '&', '|', '\n', ')']).next().unwrap_or_default();
+        let mut words = command.split(|character: char| character.is_whitespace() || "\",'[]".contains(character));
+        let mut found = AlpineCommand::default();
+        let mut has_verb = false;
+        while let Some(word) = words.next() {
+            let mut value = || words.by_ref().find(|word| !word.is_empty());
+            if let Some(group) = word.strip_prefix("--virtual=") {
+                found.group = Some(group.to_owned());
+            } else if ["-t", "--virtual"].contains(&word) {
+                found.group = value().map(str::to_owned);
+            } else if Self::WITH_VALUE.contains(&word) || REDIRECTION.is_match(word) {
+                value();
+            } else if word == verb && !has_verb {
+                has_verb = true;
+            } else if !word.is_empty() && !word.starts_with('-') && !REDIRECTED.is_match(word) && !is_file(word) {
+                found.names.push(word.split(['=', '<', '>', '~', '@']).next().unwrap_or(word).to_owned());
+            }
+        }
+        found
+    }
+
+    /// What it leaves installed once the commands after it in the same `RUN` have deleted their own, if it is something.
+    fn install(self, install: Install, after: &str) -> Option<Install> {
+        let deleted = DELETE.find_iter(after).flat_map(|delete| Self::parse(&after[delete.end()..], "").names);
+        let deleted: HashSet<String> = deleted.collect();
+        let had_names = !self.names.is_empty();
+        let is_deleted = self.group.is_some_and(|group| deleted.contains(&group));
+        let left = self.names.into_iter().filter(|name| !is_deleted && !deleted.contains(name));
+        let (variables, names): (Vec<_>, Vec<_>) = left.partition(|name| name.contains(['$', '`']));
+        let is_all_deleted = had_names && names.is_empty() && variables.is_empty();
+        (!is_all_deleted).then_some(Install { names, variables, ..install })
+    }
+}
+
+/// A package's file, which `apk` takes only with a path or its extension.
+fn is_file(word: &str) -> bool {
+    !word.contains('$') && (word.contains('/') || word.ends_with(".apk"))
 }
 
 /// The commands of a shell, each byte in its place, with spaces for the comments and for what continues a line.
@@ -223,16 +300,6 @@ fn shipping(stages: &[Stage]) -> HashSet<usize> {
         }
     }
     found
-}
-
-/// The stages that ship, have what a stage of `with_alpine` installs, and are not the base of another one that ships.
-fn alpine_stages(stages: &[Stage], shipping: &HashSet<usize>, with_alpine: &HashSet<usize>) -> usize {
-    let has_it = |stage: usize| {
-        let mut bases = std::iter::successors(Some(stage), |stage| stages[*stage].base);
-        bases.any(|stage| with_alpine.contains(&stage))
-    };
-    let is_base = |stage: usize| shipping.iter().any(|other| stages[*other].base == Some(stage));
-    shipping.iter().filter(|stage| has_it(**stage) && !is_base(**stage)).count()
 }
 
 /// The image that a reference on its own names, with its variables that have a default replaced.
@@ -544,17 +611,32 @@ mod tests {
     }
 
     #[test]
-    fn a_list_of_alpine_is_needed_for_each_stage_that_is_not_the_base_of_another() {
-        for (text, stages) in [
-            ("FROM a:1\nRUN apk add x\n", 1),
-            ("FROM a:1\nRUN dnf install x\n", 0),
-            ("FROM a:1 AS b\nRUN apk add x\nFROM b\nRUN apk add y\n", 1),
-            ("FROM a:1 AS b\nRUN apk add x\nFROM a:1\nRUN apk add y\nCOPY --from=b / /\n", 2),
-            ("FROM a:1 AS b\nRUN apk add x\nFROM b AS c\nFROM b\nCOPY --from=c / /\n", 2),
-            ("FROM a:1 AS b\nRUN apk add x\nFROM a:1\nRUN apk add y\n", 1),
+    fn the_packages_that_an_apk_add_names_are_found() {
+        for (run, names, variables) in [
+            ("apk add openssh", vec!["openssh"], vec![]),
+            ("apk add -U --no-cache 'a=1.2.3-r0' \"b>1\" c@edge d~2 && e", vec!["a", "b", "c", "d"], vec![]),
+            ("apk --repository http://h.example/a -X b add c > /dev/null 2>&1", vec!["c"], vec![]),
+            ("apk add --virtual .deps a b \\\n  c; true", vec!["a", "b", "c"], vec![]),
+            ("apk add ./a.apk b.apk /c/d e", vec!["e"], vec![]),
+            ("apk add a $PACKAGES ${B}=1", vec!["a"], vec!["$PACKAGES", "${B}"]),
+            ("apk add a b && make && apk del b", vec!["a"], vec![]),
+            ("apk add -t .deps a; apk add b; apk --no-cache del .other", vec!["a"], vec![]),
         ] {
-            assert_eq!(read(text).alpine_stages, stages, "{text}");
+            let install = &read(&format!("FROM a:1\nRUN {run}\n")).installs[0];
+            assert_eq!(
+                (&install.names, &install.variables),
+                (
+                    &names.iter().map(|name| (*name).to_owned()).collect(),
+                    &variables.iter().map(|name| (*name).to_owned()).collect()
+                ),
+                "{run}"
+            );
         }
+        for run in ["apk add --virtual .deps gcc && make && apk del .deps", "apk add gcc; make; apk del --purge gcc"] {
+            assert!(read(&format!("FROM a:1\nRUN {run}\n")).installs.is_empty(), "{run}");
+        }
+        let exec = read("FROM a:1\nRUN [\"apk\", \"add\", \"a\"]\n");
+        assert_eq!(exec.installs[0].names, ["a"]);
     }
 
     #[test]

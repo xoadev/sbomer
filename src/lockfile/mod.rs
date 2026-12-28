@@ -1,4 +1,4 @@
-mod alpine;
+pub mod alpine;
 mod android;
 mod cargo;
 mod deno;
