@@ -199,6 +199,136 @@ fn a_component_can_have_every_lockfile_and_gradle_s_is_a_warning() {
     assert_eq!((&incomplete["aggregate"], &incomplete["dependencies"][0]), (&json!("incomplete"), &json!("app")));
 }
 
+/// Checks that a component of one lockfile gives an SBOM, and that the secret of its addresses is nowhere. The same
+/// with an error that names one of them.
+#[track_caller]
+fn assert_keeps_the_secret(file: &str, lockfile: &str, shown: &[&str], (from, to): (&str, &str)) {
+    let config = format!("components:\n  a:\n    - {file}\n");
+    let output = sbom(repository(&[("sbomer.yaml", &config), (file, lockfile)]).path(), "a");
+    let (stdout, stderr) = (text(&output.stdout), text(&output.stderr));
+    assert_eq!((stderr, output.status.code()), ("", Some(0)));
+    assert!(!stdout.contains("s3cret"), "{stdout}");
+    for address in shown {
+        assert!(stdout.contains(address), "{address} in {stdout}");
+    }
+
+    let broken = lockfile.replace(from, to);
+    assert_ne!(broken, lockfile);
+    let output = sbom(repository(&[("sbomer.yaml", &config), (file, &broken)]).path(), "a");
+    let stderr = text(&output.stderr);
+    assert_eq!((text(&output.stdout), output.status.code()), ("", Some(1)));
+    assert!(stderr.starts_with(&format!("sbomer: {file}: ")) && !stderr.contains("s3cret"), "{stderr}");
+}
+
+#[test]
+fn the_secrets_of_a_pnpm_lockfile_are_not_written() {
+    let lockfile = "lockfileVersion: '9.0'
+importers:
+  .:
+    dependencies:
+      ball: {specifier: x, version: 'https://user:s3cret@h.example/ball.tgz?token=s3cret'}
+      git: {specifier: x, version: 'git+https://s3cret@h.example/git.git#0123abc'}
+      local: {specifier: x, version: 'file:/home/s3cret/local'}
+packages:
+  ball@https://user:s3cret@h.example/ball.tgz?token=s3cret:
+    resolution: {tarball: 'https://user:s3cret@h.example/ball.tgz?token=s3cret'}
+    version: 1.0.0
+  git@git+https://s3cret@h.example/git.git#0123abc:
+    resolution: {commit: 0123abc, repo: 'https://s3cret@h.example/git.git', type: git}
+  local@file:/home/s3cret/local:
+    resolution: {directory: /home/s3cret/local, type: directory}
+snapshots:
+  ball@https://user:s3cret@h.example/ball.tgz?token=s3cret: {}
+  git@git+https://s3cret@h.example/git.git#0123abc: {}
+  local@file:/home/s3cret/local: {}
+";
+    assert_keeps_the_secret(
+        "pnpm-lock.yaml",
+        lockfile,
+        &[
+            "pkg:npm/ball@1.0.0?download_url=https:%2F%2Fh.example%2Fball.tgz\"",
+            "pkg:npm/git@0123abc?vcs_url=git%2Bhttps:%2F%2Fh.example%2Fgit.git%400123abc\"",
+            "pkg:npm/local?download_url=file:%2F%2F.\"",
+        ],
+        ("  ball@https://user:s3cret@h.example/ball.tgz?token=s3cret: {}\n", ""),
+    );
+}
+
+#[test]
+fn the_secrets_of_a_cargo_lockfile_are_not_written() {
+    let lockfile = format!(
+        "version = 4\n\n[[package]]\nname = \"forked\"\nversion = \"1.0.0\"\n\
+         source = \"git+https://user:s3cret@h.example/forked?branch=s3cret#0123abc\"\n\n\
+         [[package]]\nname = \"private\"\nversion = \"2.0.0\"\n\
+         source = \"registry+https://user:s3cret@h.example/index?token=s3cret\"\nchecksum = \"{ONES}\"\n"
+    );
+    assert_keeps_the_secret(
+        "Cargo.lock",
+        &lockfile,
+        &[
+            "pkg:cargo/forked@1.0.0?vcs_url=git%2Bhttps:%2F%2Fh.example%2Fforked%400123abc\"",
+            &format!("pkg:cargo/private@2.0.0?checksum=sha256:{ONES}&repository_url=https:%2F%2Fh.example%2Findex\""),
+        ],
+        ("registry+https", "floppy+https"),
+    );
+}
+
+#[test]
+fn the_secrets_of_a_deno_lockfile_are_not_written() {
+    let lockfile = format!(
+        r#"{{"version": "5", "npm": {{"ball@1.0.0": {{"tarball": "https://user:s3cret@h.example/ball.tgz"}}}}, "remote": {{
+  "https://user:s3cret@h.example/std@1.0.0/a.ts?token=s3cret": "{ONES}",
+  "https://s3cret@h.example/loose.ts?token=s3cret#s3cret": "{ONES}"
+}}}}"#
+    );
+    let loose = format!(
+        "pkg:generic/h.example/loose.ts?checksum=sha256:{ONES}&download_url=https:%2F%2Fh.example%2Floose.ts\""
+    );
+    assert_keeps_the_secret(
+        "deno.lock",
+        &lockfile,
+        &[
+            "pkg:npm/ball@1.0.0?download_url=https:%2F%2Fh.example%2Fball.tgz\"",
+            "pkg:generic/h.example/std@1.0.0?download_url=https:%2F%2Fh.example%2Fstd%401.0.0\"",
+            &loose,
+        ],
+        ("{\"tarball\": \"https", "{\"integrity\": \"https"),
+    );
+}
+
+#[test]
+fn the_secrets_of_a_dart_lockfile_are_not_written() {
+    let lockfile = format!(
+        "packages:
+  forked:
+    dependency: transitive
+    description: {{path: '.', resolved-ref: 0123abc, url: 'https://user:s3cret@h.example/forked.git'}}
+    source: git
+    version: 1.0.0
+  local:
+    dependency: transitive
+    description: {{path: /home/s3cret/local, relative: false}}
+    source: path
+    version: 2.0.0
+  private:
+    dependency: transitive
+    description: {{name: private, sha256: '{ONES}', url: 'https://h.example/pub?token=s3cret'}}
+    source: hosted
+    version: 3.0.0
+"
+    );
+    assert_keeps_the_secret(
+        "pubspec.lock",
+        &lockfile,
+        &[
+            "pkg:pub/forked@1.0.0?vcs_url=git%2Bhttps:%2F%2Fh.example%2Fforked.git%400123abc\"",
+            "pkg:pub/local@2.0.0?download_url=file:%2F%2F.\"",
+            &format!("pkg:pub/private@3.0.0?checksum=sha256:{ONES}&repository_url=https:%2F%2Fh.example%2Fpub\""),
+        ],
+        ("source: hosted", "source: 'https://user:s3cret@h.example'"),
+    );
+}
+
 #[test]
 fn an_sbom_that_breaks_the_schema_is_not_written() {
     let config = "components:\n  server:\n    - node: Dockerfile#node\n";

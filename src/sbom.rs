@@ -132,6 +132,7 @@ fn add_named(name: &str, versions: &[Version], packages: &mut Packages) -> Resul
         let text = Some(version.text.as_str()).filter(|text| !text.is_empty());
         packages.add(Package {
             purl: package::purl("generic", name, text, &[])?,
+            hidden: None,
             kind: Kind::Program,
             name: name.to_owned(),
             version: text.map(str::to_owned),
@@ -141,7 +142,7 @@ fn add_named(name: &str, versions: &[Version], packages: &mut Packages) -> Resul
             scope: if TOOLS.contains(&name) { Scope::Excluded } else { Scope::Required },
             needs: BTreeSet::new(),
             relations: Relations::Unknown,
-        });
+        })?;
     }
     Ok(())
 }
@@ -163,6 +164,7 @@ fn add_image(image: &Image, packages: &mut Packages) -> Result<(), String> {
     let hash = digest.and_then(|digest| digest.strip_prefix("sha256:"));
     packages.add(Package {
         purl: image_purl(&image.name, tag, digest)?,
+        hidden: None,
         kind: Kind::Image,
         name: image.name.clone(),
         version: tag.or(digest).map(str::to_owned),
@@ -172,8 +174,7 @@ fn add_image(image: &Image, packages: &mut Packages) -> Result<(), String> {
         scope: if image.ships { Scope::Required } else { Scope::Excluded },
         needs: BTreeSet::new(),
         relations: Relations::Unknown,
-    });
-    Ok(())
+    })
 }
 
 /// An `oci` one with the digest, or else a `docker` one with the tag: each type identifies an image by one of them.

@@ -1,9 +1,10 @@
 //! `pubspec.lock`, of Dart and Flutter. It has no version of its own format, and no relations.
 
-use crate::package::{self, Hash, Kind, Package, Packages, Scope};
+use crate::address::Address;
+use crate::package::{Hash, Identity, Kind, Origin, Package, Packages, Scope};
 use regex::Regex;
 use serde::Deserialize;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::LazyLock;
 
 #[derive(Deserialize)]
@@ -26,12 +27,12 @@ struct Locked {
 enum Description {
     /// The SDK a package comes with.
     Sdk(String),
-    Origin(Origin),
+    From(Source),
 }
 
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "kebab-case", default)]
-struct Origin {
+struct Source {
     sha256: Option<String>,
     url: Option<String>,
     path: Option<String>,
@@ -54,7 +55,7 @@ pub fn read(text: &str, named: &HashMap<String, String>, packages: &mut Packages
     };
     for (name, locked) in &lockfile.packages {
         let read = locked.read(name, sdk_version).map_err(|error| format!("`{name}`: {error}"))?;
-        packages.add(read);
+        packages.add(read)?;
     }
     Ok(())
 }
@@ -74,33 +75,31 @@ impl Locked {
         };
         let mut version = Some(self.version.as_str());
         let origin = match (self.source.as_str(), &self.description) {
-            ("hosted", Description::Origin(Origin { url: Some(url), .. })) => {
+            ("hosted", Description::From(Source { url: Some(url), .. })) => {
                 let is_default = DEFAULT_REGISTRIES.contains(&url.trim_end_matches('/'));
-                (!is_default).then(|| ("repository_url", url.clone()))
+                if is_default { Origin::Usual } else { Origin::Registry(Address::new(url)) }
             }
-            ("git", Description::Origin(Origin { url: Some(url), resolved_ref: Some(commit), path, .. })) => {
-                let path = path.as_deref().filter(|path| *path != ".").map(|path| format!("#{path}"));
-                Some(("vcs_url", format!("git+{url}@{commit}{}", path.unwrap_or_default())))
+            ("git", Description::From(Source { url: Some(url), resolved_ref: Some(commit), path, .. })) => {
+                let path = path.as_deref().filter(|path| *path != ".");
+                Origin::Git { address: Address::new(url), commit, path }
             }
-            ("path", Description::Origin(Origin { path: Some(path), .. })) => {
-                Some(("download_url", format!("file:{path}")))
+            ("path", Description::From(Source { path: Some(path), .. })) => {
+                Origin::Download(Address::new(&format!("file:{path}")))
             }
             ("sdk", Description::Sdk(sdk)) => {
                 if self.version == NO_VERSION {
                     version = sdk_version(sdk);
                 }
-                None
+                Origin::Usual
             }
             (source, _) => return Err(format!("sbomer does not know the source `{source}`, or how it is described")),
         };
-        let qualifiers: Vec<_> = origin.iter().map(|(key, value)| (*key, value.as_str())).collect();
-        let purl = package::purl("pub", name, version, &qualifiers)?;
-        let hash = match &self.description {
-            Description::Origin(Origin { sha256: Some(hex), .. }) if !hex.is_empty() => Some(Hash::sha256(hex)),
-            _ => None,
+        let hashes: BTreeSet<_> = match &self.description {
+            Description::From(Source { sha256: Some(hex), .. }) if !hex.is_empty() => [Hash::sha256(hex)].into(),
+            _ => BTreeSet::new(),
         };
-        let package = Package::new(purl, Kind::Library, name, version);
-        Ok(Package { direct, scope, hashes: hash.into_iter().collect(), ..package })
+        let identity = Identity::new("pub", name, version, &origin, &hashes)?;
+        Ok(Package { direct, scope, hashes, ..Package::new(identity, Kind::Library, name, version) })
     }
 }
 

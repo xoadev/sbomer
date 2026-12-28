@@ -1,6 +1,7 @@
 //! `deno.lock`, versions 4 and 5. It does not tell what is only for development apart, so everything is required.
 
-use crate::package::{self, Hash, Kind, Package, Packages, Relations};
+use crate::address::Address;
+use crate::package::{Hash, Identity, Kind, Origin, Package, Packages, Relations};
 use regex::Regex;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -65,9 +66,10 @@ struct PackageJson {
 
 /// `<module>@<version>/<file>`, as deno.land, esm.sh or jsDelivr write it.
 static VERSIONED: LazyLock<Regex> = LazyLock::new(|| pattern(r"^https?://([^/?]+/(?:[^?]*?[^/?@])?)@([^/?@]+)"));
-/// GitHub's own files, whose reference has no `@`.
-static GITHUB_FILE: LazyLock<Regex> =
-    LazyLock::new(|| pattern(r"^https://raw\.githubusercontent\.com/([^/]+/[^/]+)/(?:refs/(?:tags|heads)/)?([^/]+)/"));
+/// GitHub's own files, whose reference has no `@`. A branch is not a version, so only a tag with a number or a commit is.
+static GITHUB_FILE: LazyLock<Regex> = LazyLock::new(|| {
+    pattern(r"^https://raw\.githubusercontent\.com/([^/]+/[^/]+)/(?:refs/tags/)?(v?\d[^/]*|[0-9a-f]{40})/")
+});
 
 fn pattern(expression: &str) -> Regex {
     Regex::new(expression).expect("a fixed expression")
@@ -87,31 +89,30 @@ pub fn read(text: &str, packages: &mut Packages) -> Result<(), String> {
     for (key, jsr) in &lockfile.jsr {
         let needs = jsr.dependencies.iter().map(|asked| lockfile.purl_of(lockfile.specifier(asked)?));
         let (name, version) = split(key)?;
-        let purl = jsr_purl(key)?;
+        let identity = jsr_identity(key)?;
         packages.add(Package {
-            direct: direct.contains(&purl),
+            direct: direct.contains(&identity.purl),
             hashes: BTreeSet::from([Hash::sha256(&jsr.integrity)]),
             needs: needs.collect::<Result<_, _>>()?,
             relations: Relations::Complete,
-            ..Package::new(purl, Kind::Library, name, Some(version))
-        });
+            ..Package::new(identity, Kind::Library, name, Some(version))
+        })?;
     }
     for (key, npm) in &lockfile.npm {
         let needs = npm.dependencies.iter().chain(&npm.optional_dependencies);
-        let needs = needs.map(|asked| lockfile.npm_purl(lockfile.npm_key(asked)?));
+        let needs = needs.map(|asked| Ok(lockfile.npm_identity(lockfile.npm_key(asked)?)?.purl));
         let (name, version) = split(key)?;
-        let purl = lockfile.npm_purl(key)?;
-        let hashes = npm.integrity.as_deref().map(Hash::from_integrity).transpose();
+        let identity = lockfile.npm_identity(key)?;
         packages.add(Package {
-            direct: direct.contains(&purl),
-            hashes: hashes.map_err(|error| format!("`{key}`: {error}"))?.unwrap_or_default(),
-            needs: needs.collect::<Result<_, _>>()?,
+            direct: direct.contains(&identity.purl),
+            hashes: npm.hashes(key)?,
+            needs: needs.collect::<Result<_, String>>()?,
             relations: Relations::Complete,
-            ..Package::new(purl, Kind::Library, name, Some(version))
-        });
+            ..Package::new(identity, Kind::Library, name, Some(version))
+        })?;
     }
     for (url, hash) in &lockfile.remote {
-        packages.add(remote(url, hash)?);
+        packages.add(remote(&Address::new(url), hash)?)?;
     }
     packages.direct_is_partial |= !lockfile.workspace.links.is_empty();
     Ok(())
@@ -155,8 +156,8 @@ impl Lockfile {
         let name = split(asked).map_or(asked, |(name, _)| name);
         let key = format!("{name}@{version}");
         match registry {
-            "jsr" if self.jsr.contains_key(&key) => jsr_purl(&key),
-            "npm" if self.npm.contains_key(&key) => self.npm_purl(&key),
+            "jsr" if self.jsr.contains_key(&key) => Ok(jsr_identity(&key)?.purl),
+            "npm" if self.npm.contains_key(&key) => Ok(self.npm_identity(&key)?.purl),
             _ => Err(missing()),
         }
     }
@@ -175,10 +176,19 @@ impl Lockfile {
         }
     }
 
-    fn npm_purl(&self, key: &str) -> Result<String, String> {
+    fn npm_identity(&self, key: &str) -> Result<Identity, String> {
         let (name, version) = split(key)?;
-        let origin = self.npm[key].tarball.as_deref().map(|tarball| ("download_url", tarball));
-        package::purl("npm", name, Some(version), origin.as_slice())
+        let npm = &self.npm[key];
+        let tarball = npm.tarball.as_deref().map(Address::new);
+        let origin = tarball.map_or(Origin::Usual, Origin::Download);
+        Identity::new("npm", name, Some(version), &origin, &npm.hashes(key)?)
+    }
+}
+
+impl Npm {
+    fn hashes(&self, key: &str) -> Result<BTreeSet<Hash>, String> {
+        let hashes = self.integrity.as_deref().map(Hash::from_integrity).transpose();
+        Ok(hashes.map_err(|error| format!("`{key}`: {error}"))?.unwrap_or_default())
     }
 }
 
@@ -190,33 +200,36 @@ fn split(key: &str) -> Result<(&str, &str), String> {
 }
 
 /// JSR has no type of its own in the specification.
-fn jsr_purl(key: &str) -> Result<String, String> {
+fn jsr_identity(key: &str) -> Result<Identity, String> {
     let (name, version) = split(key)?;
-    package::purl("generic", name, Some(version), &[("repository_url", "https://jsr.io")])
+    let origin = Origin::Registry(Address::new("https://jsr.io"));
+    Identity::new("generic", name, Some(version), &origin, &BTreeSet::new())
 }
 
 /// The module that a file is of, which many share: none of their hashes is the module's. One whose URL has no version is
 /// a module by itself.
-fn remote(url: &str, hash: &str) -> Result<Package, String> {
+fn remote(address: &Address, hash: &str) -> Result<Package, String> {
+    let url = address.as_str();
+    let module = |kind: &str, path: &str, origin: &Origin, name: &str, version: &str| {
+        let identity = Identity::new(kind, path, Some(version), origin, &BTreeSet::new())?;
+        Ok(Package { direct: true, ..Package::new(identity, Kind::Library, name, Some(version)) })
+    };
     if let Some(file) = GITHUB_FILE.captures(url) {
         let (_, [repository, reference]) = file.extract();
-        let purl = package::purl("github", repository, Some(reference), &[])?;
-        let name = format!("github.com/{repository}");
-        return Ok(Package { direct: true, ..Package::new(purl, Kind::Library, &name, Some(reference)) });
+        return module("github", repository, &Origin::Usual, &format!("github.com/{repository}"), reference);
     }
     if let Some(file) = VERSIONED.captures(url) {
-        let (module, [name, version]) = file.extract();
-        let purl = match name.strip_prefix("cdn.jsdelivr.net/gh/") {
-            Some(repository) => package::purl("github", repository, Some(version), &[("download_url", module)])?,
-            None => package::purl("generic", name, Some(version), &[("download_url", module)])?,
+        let (matched, [name, version]) = file.extract();
+        let origin = Origin::Download(Address::new(matched));
+        return match name.strip_prefix("cdn.jsdelivr.net/gh/") {
+            Some(repository) => module("github", repository, &origin, name, version),
+            None => module("generic", name, &origin, name, version),
         };
-        return Ok(Package { direct: true, ..Package::new(purl, Kind::Library, name, Some(version)) });
     }
-    let name = url.split_once("://").map_or(url, |(_, rest)| rest);
-    let name = name.split(['?', '#']).next().unwrap_or(name).trim_end_matches('/');
-    let purl = package::purl("generic", name, None, &[("download_url", url)])?;
+    let name = url.split_once("://").map_or(url, |(_, rest)| rest).trim_end_matches('/');
     let hashes = BTreeSet::from([Hash::sha256(hash)]);
-    Ok(Package { direct: true, hashes, ..Package::new(purl, Kind::Library, name, None) })
+    let identity = Identity::new("generic", name, None, &Origin::Download(address.clone()), &hashes)?;
+    Ok(Package { direct: true, hashes, ..Package::new(identity, Kind::Library, name, None) })
 }
 
 #[cfg(test)]
@@ -252,6 +265,7 @@ mod tests {
     "https://mod.example/std@0.2.0/path/b.ts": "05",
     "https://mod.example/std@0.3.0/path/a.ts": "06",
     "https://mod.example/loose.ts?x=1": "07",
+    "https://raw.githubusercontent.com/d/tool/main/a.ts": "09",
     "https://raw.githubusercontent.com/d/tool/v1.2.3/a.ts": "08"
   },
   "workspace": {"dependencies": ["jsr:@a/inner@^2.0.0", "npm:unused@1"]}
@@ -299,9 +313,17 @@ mod tests {
         assert_eq!(
             modules,
             [
-                ("pkg:generic/mod.example/loose.ts?download_url=https:%2F%2Fmod.example%2Floose.ts%3Fx%3D1", 1),
+                (
+                    "pkg:generic/mod.example/loose.ts?checksum=sha256:07&download_url=https:%2F%2Fmod.example%2Floose.ts",
+                    1
+                ),
                 ("pkg:generic/mod.example/std@0.2.0?download_url=https:%2F%2Fmod.example%2Fstd%400.2.0", 0),
                 ("pkg:generic/mod.example/std@0.3.0?download_url=https:%2F%2Fmod.example%2Fstd%400.3.0", 0),
+                (
+                    "pkg:generic/raw.githubusercontent.com/d/tool/main/a.ts\
+                     ?download_url=https:%2F%2Fraw.githubusercontent.com%2Fd%2Ftool%2Fmain%2Fa.ts",
+                    1,
+                ),
                 ("pkg:github/c/dom@0.1.0?download_url=https:%2F%2Fcdn.jsdelivr.net%2Fgh%2Fc%2Fdom%400.1.0", 0),
                 ("pkg:github/d/tool@v1.2.3", 0),
             ]

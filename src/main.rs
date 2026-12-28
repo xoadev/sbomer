@@ -1,3 +1,4 @@
+mod address;
 mod check;
 mod config;
 mod cyclonedx;

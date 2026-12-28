@@ -115,6 +115,8 @@ What `check` reports, always with its file:
   a Terraform or OpenTofu provider are of the archives of every platform, and are not in the SBOM.
   Dart's and OpenTofu's formats have no version, so what sbomer does not know in them is an error.
 
+  The hash of a JSR package is that of its version's manifest, which has the ones of its files.
+
 - **Gradle's `verification-metadata.xml`** can be declared, but it lists what a build downloads and
   not what ships. The SBOM takes nothing from it and says it is incomplete, with a warning.
 
@@ -130,6 +132,10 @@ a patch says so in its `pedigree`. `compositions` lists what has relations that 
 SBOM is checked against CycloneDX's schema before it is written, and carries no licenses, which
 lockfiles do not have. An image or a version that depends on a variable with no value makes the
 command fail.
+
+The credentials, the query and the fragment of an address in a lockfile are not written, nor are the
+absolute paths of a machine. A token that is part of an address's path is not told apart from the
+rest of it.
 
 `--component-version` says the version of the component itself. The SBOM has the time it was made,
 or the one in [`SOURCE_DATE_EPOCH`](https://reproducible-builds.org/specs/source-date-epoch/), with

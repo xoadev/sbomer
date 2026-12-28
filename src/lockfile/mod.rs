@@ -4,6 +4,7 @@ mod pnpm;
 mod pub_dart;
 mod terraform;
 
+use crate::address;
 use crate::package::Packages;
 use std::collections::HashMap;
 use std::path::Path;
@@ -11,6 +12,15 @@ use std::path::Path;
 /// Adds every package of a lockfile. One that sbomer cannot read is an error, never left out, but for Gradle's, which
 /// is a warning. `named` has the component's named versions.
 pub fn read(
+    file: &str,
+    text: &str,
+    named: &HashMap<String, String>,
+    packages: &mut Packages,
+) -> Result<Option<&'static str>, String> {
+    read_as_written(file, text, named, packages).map_err(|error| address::redacted(&error))
+}
+
+fn read_as_written(
     file: &str,
     text: &str,
     named: &HashMap<String, String>,

@@ -1,7 +1,8 @@
 //! `pnpm-lock.yaml`, version 9. No package says whether it is only for development: the importers do, and what they
 //! ask for is followed from them.
 
-use crate::package::{self, Hash, Kind, Package, Packages, Relations, Scope};
+use crate::address::Address;
+use crate::package::{Hash, Identity, Kind, Origin, Package, Packages, Relations, Scope};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -89,7 +90,7 @@ impl Lockfile {
             for needed in self.needs(snapshot)? {
                 package.needs.insert(self.package(needed)?.purl);
             }
-            packages.add(package);
+            packages.add(package)?;
         }
         packages.direct_is_partial |= self.links_out();
         Ok(())
@@ -165,26 +166,18 @@ impl Lockfile {
         let is_version = !address.contains([':', '/']);
         let version = locked.version.as_deref();
         let version = version.or(if is_version { Some(address) } else { locked.resolution.commit.as_deref() });
+        let hashes = match &locked.resolution.integrity {
+            Some(integrity) => Hash::from_integrity(integrity).map_err(|error| format!("`{key}`: {error}"))?,
+            None => BTreeSet::new(),
+        };
+        let kind = if address.starts_with("runtime:") { "generic" } else { "npm" };
+        let origin = if is_version || kind == "generic" { Origin::Usual } else { locked.resolution.origin() };
+        let identity = Identity::new(kind, name, version, &origin, &hashes)?;
         Ok(Package {
-            purl: if address.starts_with("runtime:") {
-                package::purl("generic", name, version, &[])?
-            } else {
-                let origin = if is_version { None } else { locked.resolution.origin() };
-                let qualifiers: Vec<_> = origin.iter().map(|(key, value)| (*key, value.as_str())).collect();
-                package::purl("npm", name, version, &qualifiers)?
-            },
-            kind: Kind::Library,
-            name: name.to_owned(),
-            version: version.map(str::to_owned),
-            hashes: match &locked.resolution.integrity {
-                Some(integrity) => Hash::from_integrity(integrity).map_err(|error| format!("`{key}`: {error}"))?,
-                None => BTreeSet::new(),
-            },
+            hashes,
             patches: patch.map(|hash| format!("Patched by pnpm, with the patch of hash {hash}")).into_iter().collect(),
-            direct: false,
-            scope: Scope::Required,
-            needs: BTreeSet::new(),
             relations: if locked.bundled_dependencies.is_some() { Relations::Partial } else { Relations::Complete },
+            ..Package::new(identity, Kind::Library, name, version)
         })
     }
 }
@@ -217,13 +210,14 @@ fn joined(directory: &str, path: &str) -> String {
 }
 
 impl Resolution {
-    /// Where a package that is not from the registry comes from, as a purl's qualifier.
-    fn origin(&self) -> Option<(&'static str, String)> {
+    /// Where a package that is not from the registry comes from.
+    fn origin(&self) -> Origin<'_> {
         if let (Some(repo), Some(commit)) = (&self.repo, &self.commit) {
-            return Some(("vcs_url", format!("git+{repo}@{commit}")));
+            return Origin::Git { address: Address::new(repo), commit, path: None };
         }
         let directory = self.directory.as_ref().map(|directory| format!("file:{directory}"));
-        Some(("download_url", self.tarball.clone().or(directory)?))
+        let address = self.tarball.clone().or(directory);
+        address.map_or(Origin::Usual, |address| Origin::Download(Address::new(&address)))
     }
 }
 

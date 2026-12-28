@@ -1,5 +1,6 @@
 //! What a component is made of, whatever the format it is read from or written in.
 
+use crate::address::Address;
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use packageurl::PackageUrl;
@@ -65,6 +66,8 @@ impl Hash {
 #[derive(Clone, Debug)]
 pub struct Package {
     pub purl: String,
+    /// What tells it from another one with the same purl, when nothing that can be written does. It is never written.
+    pub hidden: Option<String>,
     pub kind: Kind,
     pub name: String,
     pub version: Option<String>,
@@ -82,9 +85,10 @@ pub struct Package {
 
 impl Package {
     /// One that ships and that the component does not ask for itself, of which nothing else is known.
-    pub fn new(purl: String, kind: Kind, name: &str, version: Option<&str>) -> Self {
+    pub fn new(Identity { purl, hidden }: Identity, kind: Kind, name: &str, version: Option<&str>) -> Self {
         Package {
             purl,
+            hidden,
             kind,
             name: name.to_owned(),
             version: version.map(str::to_owned),
@@ -108,11 +112,17 @@ pub struct Packages {
 
 impl Packages {
     /// Adds a package, or what it says of one that is already there (from another lockfile, or with other peers).
-    pub fn add(&mut self, package: Package) {
+    pub fn add(&mut self, package: Package) -> Result<(), String> {
         let Some(known) = self.by_purl.get_mut(&package.purl) else {
             self.by_purl.insert(package.purl.clone(), package);
-            return;
+            return Ok(());
         };
+        if known.hidden != package.hidden {
+            return Err(format!(
+                "two packages are `{}`, and only what an SBOM cannot say of their addresses tells them apart",
+                package.purl
+            ));
+        }
         known.direct |= package.direct;
         known.scope = known.scope.max(package.scope);
         known.hashes.extend(package.hashes);
@@ -122,10 +132,59 @@ impl Packages {
             (same, other) if same == other => same,
             _ => Relations::Partial,
         };
+        Ok(())
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &Package> {
         self.by_purl.values()
+    }
+}
+
+/// Where a package comes from, when it is not where its kind of package usually does.
+pub enum Origin<'text> {
+    Usual,
+    Registry(Address),
+    Download(Address),
+    Git {
+        address: Address,
+        commit: &'text str,
+        /// The package's directory in the repository.
+        path: Option<&'text str>,
+    },
+}
+
+/// What a package of a lockfile is known by.
+pub struct Identity {
+    pub purl: String,
+    hidden: Option<String>,
+}
+
+impl Identity {
+    /// The hashes take the place of what the address cannot say, so that it does not make two packages the same.
+    pub fn new(
+        kind: &str,
+        path: &str,
+        version: Option<&str>,
+        origin: &Origin,
+        hashes: &BTreeSet<Hash>,
+    ) -> Result<Self, String> {
+        let (key, value, original) = match origin {
+            Origin::Usual => return Ok(Identity { purl: purl(kind, path, version, &[])?, hidden: None }),
+            Origin::Registry(address) => ("repository_url", address.to_string(), address.original()),
+            Origin::Download(address) => ("download_url", address.to_string(), address.original()),
+            Origin::Git { address, commit, path } => {
+                let address = address.as_str();
+                let git = if address.starts_with("git+") { "" } else { "git+" };
+                let path = path.map(|path| format!("#{path}")).unwrap_or_default();
+                ("vcs_url", format!("{git}{address}@{commit}{path}"), None)
+            }
+        };
+        let checksum = hashes.first().filter(|_| original.is_some());
+        let checksum = checksum.map(|hash| format!("{}:{}", hash.algorithm.replace('-', "").to_lowercase(), hash.hex));
+        let mut qualifiers = vec![(key, value.as_str())];
+        qualifiers.extend(checksum.as_deref().map(|checksum| ("checksum", checksum)));
+        let hidden = original.filter(|_| checksum.is_none()).map(str::to_owned);
+        Ok(Identity { purl: purl(kind, path, version, &qualifiers)?, hidden })
     }
 }
 
@@ -156,6 +215,7 @@ mod tests {
     fn a_package_added_twice_keeps_what_both_say() {
         let package = |scope: Scope, direct: bool, needed: &str| Package {
             purl: "pkg:npm/a@1.0.0".to_owned(),
+            hidden: None,
             kind: Kind::Library,
             name: "a".to_owned(),
             version: None,
@@ -168,11 +228,32 @@ mod tests {
         };
         for scopes in [[Scope::Excluded, Scope::Required], [Scope::Required, Scope::Excluded]] {
             let mut packages = Packages::default();
-            packages.add(package(scopes[0], true, "b"));
-            packages.add(package(scopes[1], false, "c"));
+            packages.add(package(scopes[0], true, "b")).unwrap();
+            packages.add(package(scopes[1], false, "c")).unwrap();
             let merged: Vec<_> = packages.iter().collect();
             assert_eq!((merged.len(), merged[0].scope, merged[0].direct), (1, Scope::Required, true));
             assert_eq!(Vec::from_iter(&merged[0].needs), ["b", "c"]);
         }
+    }
+
+    #[test]
+    fn two_addresses_that_look_the_same_do_not_hide_each_other() {
+        let add = |packages: &mut Packages, address: &str, hash: Option<&str>| {
+            let hashes: BTreeSet<_> = hash.map(Hash::sha256).into_iter().collect();
+            let origin = Origin::Download(Address::new(address));
+            let identity = Identity::new("npm", "a", Some("1.0.0"), &origin, &hashes).unwrap();
+            packages.add(Package::new(identity, Kind::Library, "a", Some("1.0.0")))
+        };
+        let (one, other) = ("https://a.example/a.tgz?secret=1", "https://a.example/a.tgz?secret=2");
+        let mut packages = Packages::default();
+        add(&mut packages, one, Some("01")).unwrap();
+        add(&mut packages, other, Some("02")).unwrap();
+        add(&mut packages, other, Some("01")).unwrap();
+        assert_eq!(packages.iter().count(), 2);
+
+        add(&mut packages, one, None).unwrap();
+        add(&mut packages, one, None).unwrap();
+        let error = add(&mut packages, other, None).unwrap_err();
+        assert!(error.contains("two packages are") && !error.contains("secret"), "{error}");
     }
 }

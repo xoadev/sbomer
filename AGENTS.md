@@ -15,6 +15,8 @@ A command-line tool that reads the versions a repository declares, through its `
   changed without reformatting the file. Tests check that the position holds exactly the version.
 - **A lockfile's packages go through `src/package.rs`**, which knows nothing of the file they come
   from (`src/lockfile/`) nor of the format they are written in (`src/cyclonedx.rs`).
+- **An address of a lockfile goes through `src/address.rs`** before it is part of a package or a
+  message: an SBOM is handed over, and lockfiles have tokens in them.
 - **A new dependency builds for both musl targets without a C compiler**:
   `make cli ARCH="x86_64 aarch64"`.
 - **This repository is public**: test cases are invented, never taken from a private repository.

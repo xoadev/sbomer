@@ -2,8 +2,10 @@
 //! that is a format that is not known. Its hashes are of the archives of every platform, and it does not say which of
 //! each: none is the provider's.
 
-use crate::package::{self, Kind, Package, Packages};
+use crate::address::Address;
+use crate::package::{Identity, Kind, Origin, Package, Packages};
 use regex::Regex;
+use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
 static PROVIDER: LazyLock<Regex> = LazyLock::new(|| pattern(r#"^provider "([^"/]+)/([^"]+)" \{$"#));
@@ -30,9 +32,10 @@ pub fn read(text: &str, packages: &mut Packages) -> Result<(), String> {
         } else if line == "}" {
             let (registry, path, version) = open.take().ok_or_else(unknown)?;
             let version = version.ok_or_else(|| format!("the provider {registry}/{path} has no version"))?;
-            let purl = package::purl("generic", path, Some(version), &[("repository_url", registry)])?;
+            let origin = Origin::Registry(Address::new(registry));
+            let purl = Identity::new("generic", path, Some(version), &origin, &BTreeSet::new())?;
             let name = format!("{registry}/{path}");
-            packages.add(Package { direct: true, ..Package::new(purl, Kind::Program, &name, Some(version)) });
+            packages.add(Package { direct: true, ..Package::new(purl, Kind::Program, &name, Some(version)) })?;
         } else if !OTHER.is_match(line) {
             return Err(unknown());
         }

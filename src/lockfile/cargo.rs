@@ -1,32 +1,30 @@
 //! `Cargo.lock`. It does not tell what is only for development apart, so everything is required.
 
-use crate::package::{self, Hash, Kind, Packages, Relations, Scope};
+use crate::address::{Address, LOCAL};
+use crate::package::{self, Hash, Identity, Kind, Origin, Packages, Relations};
 use cargo_lock::{Dependency, Lockfile, Package};
 use std::collections::BTreeSet;
 
 pub fn read(text: &str, packages: &mut Packages) -> Result<(), String> {
     let lockfile: Lockfile = text.parse().map_err(|error: cargo_lock::Error| error.to_string())?;
     let own = || lockfile.packages.iter().filter(|package| package.source.is_none());
-    let mut direct: BTreeSet<String> = own().map(purl).collect::<Result<_, _>>()?;
+    let mut direct: BTreeSet<String> =
+        own().map(|package| Ok(identity(package)?.purl)).collect::<Result<_, String>>()?;
     for dependency in own().flat_map(|package| &package.dependencies) {
-        direct.insert(purl(locked(&lockfile, dependency)?)?);
+        direct.insert(identity(locked(&lockfile, dependency)?)?.purl);
     }
     for package in &lockfile.packages {
-        let purl = purl(package)?;
-        let needs = package.dependencies.iter().map(|dependency| self::purl(locked(&lockfile, dependency)?));
-        let checksum = package.checksum.as_ref().map(ToString::to_string);
+        let identity = identity(package)?;
+        let needs = package.dependencies.iter();
+        let needs = needs.map(|dependency| Ok(self::identity(locked(&lockfile, dependency)?)?.purl));
+        let version = package.version.to_string();
         packages.add(package::Package {
-            kind: Kind::Library,
-            name: package.name.to_string(),
-            version: Some(package.version.to_string()),
-            hashes: checksum.into_iter().map(|hex| Hash { algorithm: "SHA-256", hex }).collect(),
-            patches: BTreeSet::new(),
-            direct: direct.contains(&purl),
-            scope: Scope::Required,
-            needs: needs.collect::<Result<_, _>>()?,
+            hashes: hashes(package),
+            direct: direct.contains(&identity.purl),
+            needs: needs.collect::<Result<_, String>>()?,
             relations: Relations::Complete,
-            purl,
-        });
+            ..package::Package::new(identity, Kind::Library, package.name.as_str(), Some(&version))
+        })?;
     }
     Ok(())
 }
@@ -38,24 +36,29 @@ fn locked<'lockfile>(lockfile: &'lockfile Lockfile, dependency: &Dependency) -> 
     found.ok_or_else(|| format!("a package needs {dependency}, which is not in the lockfile"))
 }
 
-fn purl(package: &Package) -> Result<String, String> {
-    let version = package.version.to_string();
+fn hashes(package: &Package) -> BTreeSet<Hash> {
+    package.checksum.iter().map(|checksum| Hash::sha256(&checksum.to_string())).collect()
+}
+
+fn identity(package: &Package) -> Result<Identity, String> {
     let origin = match &package.source {
         // As cargo-cyclonedx writes them: without it, they would pass for the crates.io package of the same name.
-        None => Some(("download_url", "file://.".to_owned())),
-        Some(source) if source.is_default_registry() => None,
-        Some(source) if source.is_git() => {
-            Some(("vcs_url", format!("git+{}@{}", source.url(), source.precise().unwrap_or("HEAD"))))
-        }
-        Some(source) => Some(("repository_url", source.url().to_string())),
+        None => Origin::Download(Address::new(LOCAL)),
+        Some(source) if source.is_default_registry() => Origin::Usual,
+        Some(source) if source.is_git() => Origin::Git {
+            address: Address::new(source.url().as_str()),
+            commit: source.precise().unwrap_or("HEAD"),
+            path: None,
+        },
+        Some(source) => Origin::Registry(Address::new(source.url().as_str())),
     };
-    let qualifiers: Vec<_> = origin.iter().map(|(key, value)| (*key, value.as_str())).collect();
-    package::purl("cargo", package.name.as_str(), Some(&version), &qualifiers)
+    Identity::new("cargo", package.name.as_str(), Some(&package.version.to_string()), &origin, &hashes(package))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::package::Scope;
 
     const LOCKFILE: &str = r#"version = 4
 
