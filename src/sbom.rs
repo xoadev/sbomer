@@ -177,21 +177,23 @@ fn reads(versions: &[Version], image: &Image) -> bool {
 }
 
 fn add_named(name: &str, versions: &[Version], packages: &mut Packages) -> Result<(), String> {
+    let typed = package::typed(name)?;
+    let (kind, package) = typed.unwrap_or(("generic", name));
     for version in versions {
         if version.text.contains('$') {
             return Err(format!("`{name}` is `{}`, a variable and not a version", version.text));
         }
         let text = Some(version.text.as_str()).filter(|text| !text.is_empty());
         packages.add(Package {
-            purl: package::purl("generic", name, text, &[])?,
+            purl: package::purl(kind, package, text, &[])?,
             hidden: None,
-            kind: Kind::Program,
-            name: name.to_owned(),
+            kind: if typed.is_some() { Kind::Library } else { Kind::Program },
+            name: package.to_owned(),
             version: text.map(str::to_owned),
             hashes: BTreeSet::new(),
             patches: BTreeSet::new(),
             direct: true,
-            scope: if TOOLS.contains(&name) { Scope::Excluded } else { Scope::Required },
+            scope: if TOOLS.contains(&package) { Scope::Excluded } else { Scope::Required },
             needs: BTreeSet::new(),
             relations: Relations::Unknown,
         })?;

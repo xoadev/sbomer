@@ -92,6 +92,13 @@ fn a_pre_release_is_a_different_version() {
 }
 
 #[test]
+fn a_name_with_a_type_and_one_without_it_are_two() {
+    let config = format!("{CONFIG}    - leaflet: a.sh#A\n    - npm/leaflet: a.sh#B\n");
+    let root = with(&[("sbomer.yaml", &config), ("a.sh", "A=1.2.3\nB=1.2.4\n")]);
+    assert_problems(root.path(), &[]);
+}
+
+#[test]
 fn only_the_major_and_a_range_are_unpinned() {
     for version in ["4", "^4.5.6"] {
         let root = with(&[(CODEMAGIC, &format!("workflows: {{ios: {{environment: {{xcode: {version}}}}}}}\n"))]);

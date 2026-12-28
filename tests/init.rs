@@ -199,6 +199,28 @@ fn the_name_of_the_repository_is_never_a_secret_of_its_address() {
 }
 
 #[test]
+fn an_image_is_never_named_as_a_type_of_package() {
+    let root = tracked(&[
+        ("a/Dockerfile", "FROM composer/composer:1.2.3\n"),
+        ("b/compose.yaml", "services:\n  a:\n    image: composer/composer:1.2.3\n"),
+        ("c/Dockerfile", "FROM example/composer:4.5.6\n"),
+    ]);
+    let expected = "  a:
+    - docker.io/composer/composer: a/Dockerfile#composer/composer
+  b:
+    - docker.io/composer/composer: 'b/compose.yaml#/image: composer/composer:([^\\s\"'']+)/'
+  c:
+    - example/composer: c/Dockerfile#example/composer
+";
+    assert_eq!(proposed(root.path()), expected);
+    assert_check(root.path(), "no problems\n");
+    for (component, purl) in [("a", "pkg:docker/composer/composer@1.2.3"), ("c", "pkg:docker/example/composer@4.5.6")] {
+        let output = sbomer("sbom", root.path(), &[component]);
+        assert!(text(&output.stdout).contains(&format!("\"purl\": \"{purl}\"")), "{}", text(&output.stdout));
+    }
+}
+
+#[test]
 fn with_nothing_to_declare_it_writes_nothing() {
     let root = tracked(&[("README.md", "")]);
     let output = sbomer("init", root.path(), &[]);

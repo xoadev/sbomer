@@ -2,6 +2,7 @@
 
 use crate::address::Address;
 use crate::config::{self, Component, Config, FILE, Reference, Target};
+use crate::package;
 use crate::problem::{Kind, Problem};
 use crate::reference::{self, Version};
 use crate::{Outcome, check, dockerfile, document, tracked};
@@ -297,7 +298,14 @@ impl Finder<'_> {
 
     fn image_name(&self, image: &str) -> String {
         let name = tool(tracked::name(image));
-        if self.shared.contains(name) { image.to_owned() } else { name.to_owned() }
+        if !self.shared.contains(name) {
+            name.to_owned()
+        } else if matches!(package::typed(image), Ok(None)) {
+            image.to_owned()
+        } else {
+            // `composer/composer` would be read as a package of Composer.
+            format!("docker.io/{image}")
+        }
     }
 }
 

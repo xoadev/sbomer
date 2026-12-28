@@ -200,11 +200,95 @@ impl Identity {
     }
 }
 
+/// Whether a type of package has a namespace before its name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Namespace {
+    Required,
+    Optional,
+    None,
+}
+
+/// Every type of the specification: <https://github.com/package-url/purl-spec/tree/main/types>.
+const TYPES: [(&str, Namespace); 45] = [
+    ("alpm", Namespace::Required),
+    ("apk", Namespace::Required),
+    ("bazel", Namespace::None),
+    ("bitbucket", Namespace::Required),
+    ("bitnami", Namespace::None),
+    ("brew", Namespace::Optional),
+    ("cargo", Namespace::None),
+    ("chrome-extension", Namespace::None),
+    ("cocoapods", Namespace::None),
+    ("composer", Namespace::Required),
+    ("conan", Namespace::Optional),
+    ("conda", Namespace::None),
+    ("cpan", Namespace::Optional),
+    ("cran", Namespace::None),
+    ("deb", Namespace::Required),
+    ("docker", Namespace::Optional),
+    ("gem", Namespace::None),
+    ("generic", Namespace::Optional),
+    ("git", Namespace::Required),
+    ("github", Namespace::Required),
+    ("golang", Namespace::Required),
+    ("hackage", Namespace::None),
+    ("hex", Namespace::Optional),
+    ("huggingface", Namespace::Required),
+    ("julia", Namespace::None),
+    ("luarocks", Namespace::Optional),
+    ("maven", Namespace::Required),
+    ("mlflow", Namespace::None),
+    ("nix", Namespace::Required),
+    ("npm", Namespace::Optional),
+    ("nuget", Namespace::None),
+    ("oci", Namespace::None),
+    ("opam", Namespace::None),
+    ("otp", Namespace::None),
+    ("pub", Namespace::None),
+    ("pypi", Namespace::None),
+    ("qpkg", Namespace::Required),
+    ("rpm", Namespace::Required),
+    ("spack", Namespace::Required),
+    ("swid", Namespace::Optional),
+    ("swift", Namespace::Required),
+    ("vcpkg", Namespace::None),
+    ("virtual", Namespace::Required),
+    ("vscode-extension", Namespace::Required),
+    ("yocto", Namespace::Optional),
+];
+
+/// The type that a name starts with, as `npm` in `npm/leaflet`, and the rest of it. A name whose first part is no type
+/// is a plain one, whatever it has.
+pub fn typed(name: &str) -> Result<Option<(&'static str, &str)>, String> {
+    let Some((first, rest)) = name.split_once('/') else { return Ok(None) };
+    let Some((kind, namespace)) = TYPES.into_iter().find(|(kind, _)| *kind == first) else { return Ok(None) };
+    let has_namespace = rest.contains('/');
+    let form = match namespace {
+        _ if rest.split('/').any(str::is_empty) => "a name",
+        Namespace::Required if !has_namespace => "a namespace and a name",
+        Namespace::None if has_namespace => "a name with no namespace",
+        Namespace::Optional if kind == "npm" && rest.starts_with('@') != has_namespace => {
+            "a name, or a scope and a name"
+        }
+        _ => return Ok(Some((kind, rest))),
+    };
+    let example = match namespace {
+        Namespace::Required => format!("{kind}/namespace/name"),
+        _ if kind == "npm" => "npm/name or npm/@scope/name".to_owned(),
+        _ => format!("{kind}/name"),
+    };
+    Err(format!("`{name}` starts with a type of package, `{kind}`, that asks for {form}: write {example}"))
+}
+
 /// `pkg:<kind>/<path>@<version>?<qualifiers>`, where the last part of `path` is the name.
 pub fn purl(kind: &str, path: &str, version: Option<&str>, qualifiers: &[(&str, &str)]) -> Result<String, String> {
     let (namespace, name) = path.rsplit_once('/').map_or((None, path), |(namespace, name)| (Some(namespace), name));
+    let is_separator = |character: char| "-_.".contains(character);
+    // As PyPI does it, where `a.b`, `a_b` and `a--b` are the same package.
+    let normalised = || name.split(is_separator).filter(|part| !part.is_empty()).collect::<Vec<_>>().join("-");
+    let name = if kind == "pypi" { normalised() } else { name.to_owned() };
     let build = || {
-        let mut purl = PackageUrl::new(kind, name)?;
+        let mut purl = PackageUrl::new(kind, name.as_str())?;
         if let Some(namespace) = namespace {
             purl.with_namespace(namespace)?;
         }

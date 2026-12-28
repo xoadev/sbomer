@@ -44,6 +44,20 @@ depends on the file:
 | Script, Makefile   | A variable                                        | `tools/setup.sh#PNPM_VERSION`          |
 | Any                | `/expression/`, whose first group is the version  | `Dockerfile#/pnpm@(\S+)/`              |
 
+A name can start with the type of its package, so that a scanner of vulnerabilities knows it in the
+SBOM. Without a type, the package is `generic`:
+
+```yaml
+- npm/leaflet: assets/leaflet.js#/Leaflet ([\d.]+)/
+- npm/@scope/name: tools/setup.sh#NAME_VERSION
+- maven/com.example/library: app/versions.toml#library
+```
+
+The types are those of the [package URL](https://github.com/package-url/purl-spec/tree/main/types),
+and one with a part missing is an error. A name whose first part is no type is a plain one, and a
+reference to an image is always the image. `check` and the exceptions compare whole names: `leaflet`
+and `npm/leaflet` are two.
+
 A field may match several times while every match gives the same version. An image's variant does
 not count: `1.2.3-slim` is `1.2.3`, and so is `1.2.3-dev`. Only `alpha`, `beta`, `canary`, `ea`,
 `next`, `nightly`, `pre`, `preview`, `rc` and `snapshot` make a pre-release, which is another

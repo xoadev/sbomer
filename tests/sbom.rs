@@ -444,6 +444,39 @@ fn a_file_to_add_that_is_not_there_or_not_known_fails_and_is_named() {
 }
 
 #[test]
+fn a_name_can_say_the_type_of_its_package() {
+    for (name, kind, package, purl, scope) in [
+        ("npm/leaflet", "library", "leaflet", "pkg:npm/leaflet@1.2.3", "required"),
+        ("npm/@a/b", "library", "@a/b", "pkg:npm/%40a/b@1.2.3", "required"),
+        ("npm/playwright", "library", "playwright", "pkg:npm/playwright@1.2.3", "excluded"),
+        ("maven/a.b/c", "library", "a.b/c", "pkg:maven/a.b/c@1.2.3", "required"),
+        ("github/acme/tool", "library", "acme/tool", "pkg:github/acme/tool@1.2.3", "required"),
+        ("golang/h.example/a/b", "library", "h.example/a/b", "pkg:golang/h.example/a/b@1.2.3", "required"),
+        ("pypi/A.b__c", "library", "A.b__c", "pkg:pypi/a-b-c@1.2.3", "required"),
+        ("leaflet", "application", "leaflet", "pkg:generic/leaflet@1.2.3", "required"),
+        ("acme/tool", "application", "acme/tool", "pkg:generic/acme/tool@1.2.3", "required"),
+    ] {
+        let config = format!("components:\n  a:\n    - {name}: a.sh#A\n");
+        let output = sbom(repository(&[("sbomer.yaml", &config), ("a.sh", "A=1.2.3\n")]).path(), "a");
+        let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let found = &document["components"][0];
+        assert_eq!(
+            [&found["type"], &found["name"], &found["purl"], &found["scope"]],
+            [&json!(kind), &json!(package), &json!(purl), &json!(scope)]
+        );
+    }
+}
+
+#[test]
+fn a_typed_name_and_a_lockfile_are_the_same_package() {
+    let config = "components:\n  a:\n    - pnpm-lock.yaml\n    - npm/only-dev: a.sh#A\n";
+    let root = repository(&[("sbomer.yaml", config), ("a.sh", "A=2.0.0\n"), ("pnpm-lock.yaml", PNPM_LOCK)]);
+    let document: Value = serde_json::from_slice(&sbom(root.path(), "a").stdout).unwrap();
+    let components = document["components"].as_array().unwrap();
+    assert_eq!((components.len(), &components[0]["scope"]), (2, &json!("required")));
+}
+
+#[test]
 fn an_sbom_that_breaks_the_schema_is_not_written() {
     let config = "components:\n  server:\n    - node: Dockerfile#node\n";
     let root = repository(&[("sbomer.yaml", config), ("Dockerfile", "FROM node:1.2.3@sha256:short\n")]);

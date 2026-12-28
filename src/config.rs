@@ -2,6 +2,7 @@
 
 use crate::dockerfile;
 use crate::document::Format;
+use crate::package;
 use indexmap::IndexMap;
 use regex::Regex;
 use serde::Deserialize;
@@ -169,6 +170,9 @@ fn reference(entry: Entry, line: u64) -> Result<Reference, String> {
             };
             let file = inside_root(file.to_owned())?;
             let field = self::field(&file, field)?;
+            if !matches!(field, Field::Image(_)) {
+                package::typed(&name)?;
+            }
             Ok(Reference { file, target: Target::Version { name, field }, line })
         }
     }
@@ -248,6 +252,27 @@ mod tests {
         for empty in [node.replace("why", "' '"), node.replace("node", "''")] {
             assert!(with(&empty).unwrap_err().contains("line 3: an exception needs a name and a reason"));
         }
+    }
+
+    #[test]
+    fn a_name_with_a_type_is_whole() {
+        let with = |name: &str, place: &str| parse(&format!("components:\n  a:\n    - {name}: {place}\n"));
+        for (name, form) in [
+            ("maven/okio", "write maven/namespace/name"),
+            ("composer/composer", "write composer/namespace/name"),
+            ("cargo/a/b", "write cargo/name"),
+            ("npm/@a", "write npm/name or npm/@scope/name"),
+            ("npm/a/b", "write npm/name or npm/@scope/name"),
+            ("npm/", "write npm/name or npm/@scope/name"),
+        ] {
+            let error = with(name, "a.sh#A").unwrap_err();
+            assert!(
+                error.starts_with(&format!("line 3: `{name}` starts with a type")) && error.ends_with(form),
+                "{error}"
+            );
+        }
+        assert!(with("composer/composer", "Dockerfile#composer/composer").is_ok());
+        assert!(with("acme/a", "a.sh#A").is_ok());
     }
 
     #[test]
