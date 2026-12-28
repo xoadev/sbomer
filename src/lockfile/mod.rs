@@ -1,3 +1,4 @@
+mod alpine;
 mod android;
 mod cargo;
 mod cargo_manifests;
@@ -45,6 +46,13 @@ pub const VERIFICATION_METADATA: &str = "verification-metadata.xml";
 pub const ANDROID_LIBRARIES: &str = "sdkDependencies.txt";
 pub const SWIFT_PACKAGES: &str = "Package.resolved";
 
+/// The end of its path, in an image or out of it: its name says little.
+pub const ALPINE_LIST: &str = "lib/apk/db/installed";
+
+pub fn is_alpine_list(file: &str) -> bool {
+    Path::new(file).ends_with(ALPINE_LIST)
+}
+
 /// Adds every package of a lockfile. One that sbomer cannot read is an error, never left out, but for Gradle's
 /// `VERIFICATION_METADATA`, which gives none. `named` has the component's named versions.
 pub fn read(
@@ -64,8 +72,9 @@ pub fn read(
         ANDROID_LIBRARIES => android::read(text, packages),
         SWIFT_PACKAGES => swift::read(text, packages),
         VERIFICATION_METADATA => Ok(()),
+        _ if is_alpine_list(file) => alpine::read(text, packages),
         _ => Err("sbomer cannot read this lockfile yet, only .terraform.lock.hcl, Cargo.lock, Package.resolved, \
-                  deno.lock, pnpm-lock.yaml, pubspec.lock, sdkDependencies.txt and uv.lock"
+                  deno.lock, pnpm-lock.yaml, pubspec.lock, sdkDependencies.txt, uv.lock and lib/apk/db/installed"
             .to_owned()),
     };
     read.map_err(address::message)

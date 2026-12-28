@@ -78,6 +78,8 @@ pub struct Package {
     /// The component asks for it itself, not only through another package.
     pub direct: bool,
     pub scope: Scope,
+    /// As it is written where the package is read.
+    pub license: Option<String>,
     /// The purls of the packages it needs.
     pub needs: BTreeSet<String>,
     pub relations: Relations,
@@ -96,6 +98,7 @@ impl Package {
             patches: BTreeSet::new(),
             direct: false,
             scope: Scope::Required,
+            license: None,
             needs: BTreeSet::new(),
             relations: Relations::Unknown,
         }
@@ -130,6 +133,7 @@ impl Packages {
         known.hashes.extend(package.hashes);
         known.patches.extend(package.patches);
         known.needs.extend(package.needs);
+        known.license = known.license.take().or(package.license);
         known.relations = match (known.relations, package.relations) {
             (same, other) if same == other => same,
             _ => Relations::Partial,
@@ -172,6 +176,11 @@ pub struct Identity {
 }
 
 impl Identity {
+    /// One whose purl says all there is to say.
+    pub fn known(purl: String) -> Self {
+        Identity { purl, hidden: None }
+    }
+
     /// The hashes take the place of what the address cannot say, so that it does not make two packages the same.
     pub fn new(
         kind: &str,
@@ -323,6 +332,7 @@ mod tests {
             patches: BTreeSet::new(),
             direct,
             scope,
+            license: None,
             needs: BTreeSet::from([needed.to_owned()]),
             relations: Relations::Complete,
         };

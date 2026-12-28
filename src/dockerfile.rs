@@ -81,7 +81,12 @@ pub struct Dockerfile {
     pub images: Vec<Image>,
     /// Where a stage that ends in the image installs packages of its system, which only the build knows.
     pub installs: Vec<Install>,
+    /// How many lists of Alpine's packages have all that `ALPINE_INSTALL` installs in those stages: a stage has what the
+    /// one it starts from installs.
+    pub alpine_stages: usize,
 }
+
+pub const ALPINE_INSTALL: &str = "apk add";
 
 pub struct Install {
     pub line: usize,
@@ -165,8 +170,14 @@ pub fn read(text: &str) -> Dockerfile {
     for (image, stage) in images.iter_mut().zip(stage_of) {
         image.ships = stage.is_some_and(|stage| shipping.contains(&stage));
     }
+    let with_alpine: HashSet<usize> = installs
+        .iter()
+        .filter(|(_, install)| install.command == ALPINE_INSTALL)
+        .filter_map(|(stage, _)| *stage)
+        .collect();
+    let alpine_stages = alpine_stages(&stages, &shipping, &with_alpine);
     let installs = installs.into_iter().filter(|(stage, _)| stage.is_some_and(|stage| shipping.contains(&stage)));
-    Dockerfile { images, installs: installs.map(|(_, install)| install).collect() }
+    Dockerfile { images, installs: installs.map(|(_, install)| install).collect(), alpine_stages }
 }
 
 /// The commands of a shell, each byte in its place, with spaces for the comments and for what continues a line.
@@ -212,6 +223,16 @@ fn shipping(stages: &[Stage]) -> HashSet<usize> {
         }
     }
     found
+}
+
+/// The stages that ship, have what a stage of `with_alpine` installs, and are not the base of another one that ships.
+fn alpine_stages(stages: &[Stage], shipping: &HashSet<usize>, with_alpine: &HashSet<usize>) -> usize {
+    let has_it = |stage: usize| {
+        let mut bases = std::iter::successors(Some(stage), |stage| stages[*stage].base);
+        bases.any(|stage| with_alpine.contains(&stage))
+    };
+    let is_base = |stage: usize| shipping.iter().any(|other| stages[*other].base == Some(stage));
+    shipping.iter().filter(|stage| has_it(**stage) && !is_base(**stage)).count()
 }
 
 /// The image that a reference on its own names, with its variables that have a default replaced.
@@ -519,6 +540,20 @@ mod tests {
             "RUN <<EOF\n# apt-get install x\ntrue # ñ apk add x\nEOF",
         ] {
             assert_eq!(installs(&format!("FROM a:1\n{run}\n")), [], "{run}");
+        }
+    }
+
+    #[test]
+    fn a_list_of_alpine_is_needed_for_each_stage_that_is_not_the_base_of_another() {
+        for (text, stages) in [
+            ("FROM a:1\nRUN apk add x\n", 1),
+            ("FROM a:1\nRUN dnf install x\n", 0),
+            ("FROM a:1 AS b\nRUN apk add x\nFROM b\nRUN apk add y\n", 1),
+            ("FROM a:1 AS b\nRUN apk add x\nFROM a:1\nRUN apk add y\nCOPY --from=b / /\n", 2),
+            ("FROM a:1 AS b\nRUN apk add x\nFROM b AS c\nFROM b\nCOPY --from=c / /\n", 2),
+            ("FROM a:1 AS b\nRUN apk add x\nFROM a:1\nRUN apk add y\n", 1),
+        ] {
+            assert_eq!(read(text).alpine_stages, stages, "{text}");
         }
     }
 

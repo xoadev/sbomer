@@ -128,6 +128,7 @@ What `check` reports, always with its file:
   | `Package.resolved`, versions 1 to 3 | No             | No             | No                              |
   | `sdkDependencies.txt`               | Yes            | Yes            | It has none                     |
   | `uv.lock`, version 1                | No             | Yes            | Yes                             |
+  | `lib/apk/db/installed`, of Alpine   | No             | Yes            | No                              |
 
   A module that Deno imports by its URL is one package per version, not one per file. The hashes of
   a Terraform or OpenTofu provider are of the archives of every platform, and are not in the SBOM.
@@ -160,9 +161,9 @@ What `check` reports, always with its file:
 What is only for development is `excluded` where the lockfile tells it apart. Every importer of a
 pnpm workspace counts as shipped, and only its `devDependencies` are `excluded`. A pnpm package with
 a patch says so in its `pedigree`. `compositions` lists what has relations that no file says. The
-SBOM is checked against CycloneDX's schema before it is written, and carries no licenses, which
-lockfiles do not have. An image or a version that depends on a variable with no value makes the
-command fail.
+SBOM is checked against CycloneDX's schema before it is written, and only has the licenses of
+Alpine's packages, since no other lockfile says them. An image or a version that depends on a
+variable with no value makes the command fail.
 
 The credentials, the query and the fragment of an address in a lockfile are not written, nor are the
 absolute paths of a machine. An address of an unknown form makes the command fail. A token that is
@@ -195,6 +196,23 @@ sbomer sbom app --add app/build/outputs/sdk-dependencies/release/sdkDependencies
 A component with a `verification-metadata.xml` or a version named `gradle` and no
 `sdkDependencies.txt`, or with a version named `xcode` and no `Package.resolved`, gives a warning,
 and its SBOM says that it is incomplete.
+
+### The packages that Alpine installs
+
+What `apk add` installs in an image is in the list that Alpine keeps in it. `--add` reads it from a
+path that ends like the one it has there, `lib/apk/db/installed`:
+
+```sh
+docker build --target ssh --tag ssh-stage .
+mkdir -p build/ssh/lib/apk/db
+docker run --rm --entrypoint cat ssh-stage /lib/apk/db/installed > build/ssh/lib/apk/db/installed
+sbomer sbom server --add build/ssh/lib/apk/db/installed
+```
+
+Take it out of the stage that runs `apk add`, not of the last one when that only copies some files
+from it. With several stages like that, add one list for each. All the packages of a list are
+`required`, those of the base image included, since it does not say which files end in the last
+stage.
 
 ### Options
 

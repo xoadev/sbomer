@@ -4,6 +4,8 @@ use crate::VERSION;
 use crate::package::{Kind, Package, Packages, Relations, Scope};
 use jsonschema::Registry;
 use serde_json::{Value, json};
+use std::collections::HashSet;
+use std::sync::LazyLock;
 use time::OffsetDateTime;
 use time::macros::format_description;
 
@@ -81,6 +83,9 @@ fn component(package: &Package) -> Value {
         let hashes = package.hashes.iter().map(|hash| json!({ "alg": hash.algorithm, "content": hash.hex }));
         component["hashes"] = hashes.collect();
     }
+    if let Some(license) = &package.license {
+        component["licenses"] = licenses(license);
+    }
     if !package.patches.is_empty() {
         let mut published = component.clone();
         for of_this_document in ["bom-ref", "scope"] {
@@ -95,6 +100,38 @@ fn component(package: &Package) -> Value {
         });
     }
     component
+}
+
+/// As an expression of SPDX's when it is one, and with its text as a name otherwise.
+fn licenses(written: &str) -> Value {
+    static IDENTIFIERS: LazyLock<HashSet<String>> = LazyLock::new(|| {
+        let schema: Value = serde_json::from_str(SPDX_SCHEMA).expect("the bundled schemas are JSON");
+        let identifiers = schema["enum"].as_array().into_iter().flatten().filter_map(Value::as_str);
+        identifiers.map(str::to_owned).collect()
+    });
+    let spaced = written.replace('(', " ( ").replace(')', " ) ");
+    let mut open = 0;
+    let mut wants_name = true;
+    let is_expression = spaced.split_whitespace().all(|word| {
+        let is_expected = match word {
+            "(" => wants_name,
+            ")" => !wants_name && open > 0,
+            "AND" | "OR" | "WITH" => !wants_name,
+            name => wants_name && IDENTIFIERS.contains(name.trim_end_matches('+')),
+        };
+        match word {
+            "(" => open += 1,
+            ")" => open -= i32::from(is_expected),
+            "AND" | "OR" | "WITH" => wants_name = true,
+            _ => wants_name = false,
+        }
+        is_expected
+    });
+    if is_expression && !wants_name && open == 0 {
+        json!([{ "expression": written }])
+    } else {
+        json!([{ "license": { "name": written } }])
+    }
 }
 
 fn validate(document: &Value) -> Result<(), String> {
@@ -118,6 +155,17 @@ fn validate(document: &Value) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_license_is_an_expression_only_when_it_is_one_of_spdx() {
+        for written in ["MIT", "GPL-2.0-or-later WITH Classpath-exception-2.0", "MIT AND (Zlib OR 0BSD)", "Apache-2.0+"]
+        {
+            assert_eq!(licenses(written), json!([{ "expression": written }]));
+        }
+        for written in ["custom AND MIT", "MIT Zlib", "MIT AND", "(MIT", "MIT)", "2-clause BSD-like license", "()"] {
+            assert_eq!(licenses(written), json!([{ "license": { "name": written } }]));
+        }
+    }
 
     #[test]
     fn a_document_that_breaks_the_schema_is_not_valid() {

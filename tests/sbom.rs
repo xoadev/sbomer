@@ -442,13 +442,49 @@ fn what_ends_in_the_image_through_another_stage_is_said() {
     let config = "components:\n  server:\n    - base: Dockerfile#base\n";
     let output = sbom(repository(&[("sbomer.yaml", config), ("Dockerfile", dockerfile)]).path(), "server");
     let warning = "sbomer: warning: Dockerfile:2: what `apk add` installs is not in the SBOM, which says that it is \
-                   incomplete\n";
+                   incomplete: add the lib/apk/db/installed of its stage with --add\n";
     assert_eq!((text(&output.stderr), output.status.code()), (warning, Some(0)));
     let document: Value = serde_json::from_slice(&output.stdout).unwrap();
     let components = document["components"].as_array().unwrap();
     let scopes: Vec<_> = components.iter().map(|component| json!([component["name"], component["scope"]])).collect();
     assert_eq!(scopes, [json!(["alpine", "required"]), json!(["base", "required"])]);
     assert_eq!(document["compositions"][0]["dependencies"][0], "server");
+}
+
+#[test]
+fn the_list_of_alpine_takes_away_only_the_warning_of_what_it_has() {
+    let dockerfile = "FROM alpine:1.2.3 AS ssh\nRUN apk add openssh\nFROM debian:4.5.6 AS deb\nRUN apt-get install x\n\
+                      FROM alpine:1.2.3\nCOPY --from=ssh /ssh /ssh\nCOPY --from=deb /x /x\n";
+    let config = "components:\n  a:\n    - alpine: Dockerfile#alpine\n";
+    let installed = "P:openssh\nV:9.9_p2-r0\nA:x86_64\nL:custom\nD:musl\n\nP:musl\nV:1.2.5-r0\nA:x86_64\nL:MIT\n\n";
+    let list = "ssh/lib/apk/db/installed";
+    let root = repository(&[
+        ("sbomer.yaml", config),
+        ("Dockerfile", dockerfile),
+        (list, installed),
+        ("empty/lib/apk/db/installed", ""),
+    ]);
+    let added = |file: &str| sbomer("sbom", root.path(), &["a", "--add", root.path().join(file).to_str().unwrap()]);
+
+    let output = added(list);
+    let warning = "sbomer: warning: Dockerfile:4: what `apt-get install` installs is not in the SBOM, which says that it \
+                   is incomplete\n";
+    assert_eq!((text(&output.stderr), output.status.code()), (warning, Some(0)));
+    let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let found = |name: &str| {
+        let mut components = document["components"].as_array().unwrap().iter();
+        components.find(|component| component["name"] == name).unwrap().clone()
+    };
+    let openssh = found("openssh");
+    assert_eq!(openssh["purl"], "pkg:apk/alpine/openssh@9.9_p2-r0?arch=x86_64");
+    assert_eq!(
+        (&openssh["scope"], &openssh["licenses"]),
+        (&json!("required"), &json!([{"license": {"name": "custom"}}]))
+    );
+    assert_eq!(found("musl")["licenses"], json!([{"expression": "MIT"}]));
+    assert_eq!(document["compositions"][0]["dependencies"][0], "a");
+
+    assert_fails(&added("empty/lib/apk/db/installed"), 1, "empty/lib/apk/db/installed: it has no packages");
 }
 
 #[test]

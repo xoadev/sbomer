@@ -1,7 +1,7 @@
 use crate::config::{Component, Config, FILE, Field, Reference, Target};
 use crate::cyclonedx::Product;
-use crate::dockerfile::{self, Dockerfile, Image, Install};
-use crate::lockfile::{ANDROID_LIBRARIES, Directory, SWIFT_PACKAGES, VERIFICATION_METADATA};
+use crate::dockerfile::{self, ALPINE_INSTALL, Dockerfile, Image, Install};
+use crate::lockfile::{ALPINE_LIST, ANDROID_LIBRARIES, Directory, SWIFT_PACKAGES, VERIFICATION_METADATA};
 use crate::package::{self, Hash, Kind, Package, Packages, Relations, Scope};
 use crate::problem::Problem;
 use crate::reference::{self, Version};
@@ -83,6 +83,7 @@ fn packages(root: &Path, component: &Component, added: &[PathBuf]) -> Result<(Pa
     let named = named(&readings);
     let mut images: BTreeMap<&str, Dockerfile> = BTreeMap::new();
     let mut with_packages = HashSet::new();
+    let mut alpine_lists = 0;
     let mut read_lockfile = |file: &str, text: &str, directory: &Directory, packages: &mut Packages| {
         let mut own = Packages::default();
         lockfile::read(file, text, directory, &named, &mut own)?;
@@ -91,6 +92,7 @@ fn packages(root: &Path, component: &Component, added: &[PathBuf]) -> Result<(Pa
         }
         if !own.is_empty() {
             with_packages.insert(tracked::name(file).to_owned());
+            alpine_lists += usize::from(lockfile::is_alpine_list(file));
         }
         packages.merge(own)
     };
@@ -121,13 +123,11 @@ fn packages(root: &Path, component: &Component, added: &[PathBuf]) -> Result<(Pa
         }
     }
     let mut warnings = String::new();
+    let mut installs = Vec::new();
+    let mut alpine_stages = 0;
     for (file, dockerfile) in images {
-        for Install { line, command } in &dockerfile.installs {
-            warnings += &format!(
-                "sbomer: warning: {file}:{line}: what `{command}` installs is not in the SBOM, which says that it is \
-                 incomplete\n"
-            );
-        }
+        installs.extend(dockerfile.installs.into_iter().map(|install| (file, install)));
+        alpine_stages += dockerfile.alpine_stages;
         if let Err(error) = dockerfile.images.iter().try_for_each(|image| add_image(image, &mut packages)) {
             errors += &format!("sbomer: {file}: {error}\n");
         }
@@ -148,10 +148,32 @@ fn packages(root: &Path, component: &Component, added: &[PathBuf]) -> Result<(Pa
             errors += &format!("sbomer: {}: {error}\n", file.display());
         }
     }
+    warnings += &without_installed(&installs, alpine_stages, alpine_lists);
     warnings += &without_native_libraries(component, added, &with_packages);
     packages.direct_is_partial |= !warnings.is_empty();
     warnings.insert_str(0, &packages.warnings.concat());
     if errors.is_empty() { Ok((packages, warnings)) } else { Err(errors) }
+}
+
+/// A warning for each place where a Dockerfile installs packages that are not in the SBOM. Alpine's are when there is a
+/// list for each stage that installs some.
+fn without_installed(installs: &[(&str, Install)], alpine_stages: usize, alpine_lists: usize) -> String {
+    let warning = |(file, Install { line, command }): &(&str, Install)| {
+        let is_alpine = command == ALPINE_INSTALL;
+        let how = match (is_alpine, alpine_stages) {
+            (true, _) if alpine_lists >= alpine_stages => return None,
+            (true, 1) => format!(": add the {ALPINE_LIST} of its stage with --add"),
+            (true, stages) => {
+                format!(": add the {ALPINE_LIST} of each of the {stages} stages that install some with --add")
+            }
+            _ => String::new(),
+        };
+        Some(format!(
+            "sbomer: warning: {file}:{line}: what `{command}` installs is not in the SBOM, which says that it is \
+             incomplete{how}\n"
+        ))
+    };
+    installs.iter().filter_map(warning).collect()
 }
 
 /// A warning for each platform that the component is built for, as far as it says, and whose native libraries it does not
@@ -217,6 +239,7 @@ fn add_named(name: &str, versions: &[Version], packages: &mut Packages) -> Resul
             patches: BTreeSet::new(),
             direct: true,
             scope: if TOOLS.contains(&package) { Scope::Excluded } else { Scope::Required },
+            license: None,
             needs: BTreeSet::new(),
             relations: Relations::Unknown,
         })?;
@@ -249,6 +272,7 @@ fn add_image(image: &Image, packages: &mut Packages) -> Result<(), String> {
         patches: BTreeSet::new(),
         direct: true,
         scope: if image.ships { Scope::Required } else { Scope::Excluded },
+        license: None,
         needs: BTreeSet::new(),
         relations: Relations::Unknown,
     })
