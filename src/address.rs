@@ -59,6 +59,17 @@ impl Address {
         self.original.as_deref()
     }
 
+    /// Without its port. There is none for a path.
+    pub fn host(&self) -> Option<&str> {
+        let host = URL.captures(&self.shown).and_then(|url| url.get(4)).map(|host| host.as_str());
+        let host = host.or_else(|| {
+            let address = GIT_OVER_SSH.is_match(&self.shown).then_some(self.shown.as_str())?;
+            address.strip_prefix("git@")?.split(':').next()
+        });
+        let host = host.map(|host| host.rsplit_once(':').map_or(host, |(host, _)| host));
+        host.filter(|_| self.shown != LOCAL)
+    }
+
     /// What follows the host.
     pub fn path(&self) -> Option<&str> {
         let of_url = URL.captures(&self.shown).map(|url| url.get(5));

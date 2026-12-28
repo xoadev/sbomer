@@ -182,7 +182,11 @@ fn a_component_can_have_every_lockfile_and_gradle_s_is_a_warning() {
     ]);
     let output = sbom(root.path(), "app");
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
-    assert!(text(&output.stderr).starts_with("sbomer: warning: verification-metadata.xml: it lists what the build"));
+    assert_eq!(
+        text(&output.stderr),
+        "sbomer: warning: app: the native libraries of Android are not in the SBOM, which says that it is incomplete: \
+         add the sdkDependencies.txt of its build with --add\n"
+    );
     let document: Value = serde_json::from_slice(&output.stdout).unwrap();
     let components = document["components"].as_array().unwrap();
     let purls: Vec<_> = components.iter().map(|component| component["purl"].as_str().unwrap()).collect();
@@ -353,6 +357,55 @@ fn a_named_version_that_is_an_address_has_no_secret_in_any_command() {
         let output = sbomer(command, root.path(), &arguments);
         let printed = format!("{}{}", text(&output.stdout), text(&output.stderr));
         assert!(printed.contains("h.example") && !printed.contains("s3cret"), "{command}: {printed}");
+    }
+}
+
+const ANDROID: &str = r#"library {
+  maven_library { groupId: "a.b" artifactId: "c" version: "1.2.3" }
+  repo_index { }
+}
+module_dependencies { module_name: "base" dependency_index: 0 }
+repositories { maven_repo { url: "https://user:s3cret@h.example/maven" } }
+"#;
+
+#[test]
+fn what_the_build_leaves_is_added_from_anywhere() {
+    let config = "components:\n  app:\n    - verification-metadata.xml\n    - xcode: ci.yaml#xcode\n";
+    let root = repository(&[("sbomer.yaml", config), ("verification-metadata.xml", ""), ("ci.yaml", "xcode: 4.5.6\n")]);
+    let swift = r#"{"pins": [{"identity": "s", "kind": "remoteSourceControl", "location": "https://h.example/a/s",
+        "state": {"revision": "0123", "version": "7.8.9"}}], "version": 3}"#;
+    let build = repository(&[("sdkDependencies.txt", ANDROID), ("Package.resolved", swift)]);
+    let added = |file: &str| build.path().join(file).to_str().unwrap().to_owned();
+    let (android, ios) = (added("sdkDependencies.txt"), added("Package.resolved"));
+
+    let warned = |arguments: &[&str]| {
+        let output = sbomer("sbom", root.path(), &[&["app"], arguments].concat());
+        assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+        let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let is_incomplete = document["compositions"][0]["dependencies"][0] == "app";
+        assert!(!text(&output.stdout).contains("s3cret"));
+        let platforms = ["Android", "iOS"].map(|platform| text(&output.stderr).contains(platform));
+        (document["components"].as_array().unwrap().len(), is_incomplete, platforms)
+    };
+    assert_eq!(warned(&[]), (1, true, [true, true]));
+    assert_eq!(warned(&["--add", &android]), (2, true, [false, true]));
+    assert_eq!(warned(&["--add", &android, "--add", &ios]), (3, false, [false, false]));
+}
+
+#[test]
+fn a_file_to_add_that_is_not_there_or_not_known_fails_and_is_named() {
+    let root = repository(&[
+        ("sbomer.yaml", "components:\n  app: []\n"),
+        ("other.txt", ""),
+        ("x/sdkDependencies.txt", "library {"),
+    ]);
+    for (file, reason) in [
+        ("sdkDependencies.txt", "sdkDependencies.txt: No such file"),
+        ("other.txt", "other.txt: sbomer cannot read this lockfile yet"),
+        ("x/sdkDependencies.txt", "x/sdkDependencies.txt: it is cut short"),
+    ] {
+        let path = root.path().join(file);
+        assert_fails(&sbomer("sbom", root.path(), &["app", "--add", path.to_str().unwrap()]), 1, reason);
     }
 }
 

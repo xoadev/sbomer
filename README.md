@@ -103,22 +103,25 @@ What `check` reports, always with its file:
 - **Every package of the lockfiles**, with what each lockfile says of it. Any other lockfile makes
   the command fail: nothing is left out in silence.
 
-  | Lockfile                         | Hashes          | Relations | Tells development apart |
-  | -------------------------------- | --------------- | --------- | ----------------------- |
-  | `pnpm-lock.yaml`, version 9      | Yes             | Yes       | Yes                     |
-  | `Cargo.lock`                     | Yes             | Yes       | No                      |
-  | `deno.lock`, versions 4 and 5    | Not of modules  | Not of modules | No                 |
-  | `pubspec.lock`                   | Yes             | No        | Only what is asked for directly |
-  | `.terraform.lock.hcl`            | No              | No        | No                      |
+  | Lockfile                            | Hashes         | Relations      | Tells development apart         |
+  | ----------------------------------- | -------------- | -------------- | ------------------------------- |
+  | `pnpm-lock.yaml`, version 9         | Yes            | Yes            | Yes                             |
+  | `Cargo.lock`                        | Yes            | Yes            | No                              |
+  | `deno.lock`, versions 4 and 5       | Not of modules | Not of modules | No                              |
+  | `pubspec.lock`                      | Yes            | No             | Only what is asked for directly |
+  | `.terraform.lock.hcl`               | No             | No             | No                              |
+  | `Package.resolved`, versions 1 to 3 | No             | No             | No                              |
+  | `sdkDependencies.txt`               | Yes            | Yes            | It has none                     |
 
   A module that Deno imports by its URL is one package per version, not one per file. The hashes of
   a Terraform or OpenTofu provider are of the archives of every platform, and are not in the SBOM.
-  Dart's and OpenTofu's formats have no version, so what sbomer does not know in them is an error.
+  Dart's, OpenTofu's and Android's formats have no version, so what sbomer does not know in them is
+  an error.
 
   The hash of a JSR package is that of its version's manifest, which has the ones of its files.
 
 - **Gradle's `verification-metadata.xml`** can be declared, but it lists what a build downloads and
-  not what ships. The SBOM takes nothing from it and says it is incomplete, with a warning.
+  not what ships, so the SBOM takes nothing from it.
 
 - **The versions with a name.** What is known to only build or test (`pnpm`, `gradle`, `rust`… the
   list is in `src/sbom.rs`) has the scope `excluded`, and any other name is `required`.
@@ -140,6 +143,28 @@ part of an address's path is not told apart from the rest of it.
 `--component-version` says the version of the component itself. The SBOM has the time it was made,
 or the one in [`SOURCE_DATE_EPOCH`](https://reproducible-builds.org/specs/source-date-epoch/), with
 which the same files give the same SBOM.
+
+### The native libraries of an app
+
+No file of a repository lists them until the app is built. `--add <file>` reads what the build
+leaves behind as one more lockfile of the component, wherever it is, and can be repeated:
+
+```sh
+sbomer sbom app --add app/build/outputs/sdk-dependencies/release/sdkDependencies.txt
+```
+
+- **Android**: `sdkDependencies.txt`, with every library of the app, its hash and its relations. The
+  Android Gradle plugin writes it in `build/outputs/sdk-dependencies/<variant>/` of the app's module
+  when it assembles the APK of a release variant. Building the bundle (`bundleRelease`) does not
+  write it, nor does a debug variant: there, `./gradlew :app:sdkReleaseDependencyData` does. An app
+  with `dependenciesInfo { includeInApk = false }` has neither the file nor the task.
+- **iOS**: `Package.resolved`, of Swift Package Manager, versions 1 to 3, with neither hashes nor
+  relations. Xcode writes it in `project.xcworkspace/xcshareddata/swiftpm/`, inside the
+  `.xcodeproj`, when it resolves the packages, and it may be in the repository already: then it is
+  declared as any other lockfile. CocoaPods is not read.
+
+A component with a `verification-metadata.xml` and no `sdkDependencies.txt`, or with a version named
+`xcode` and no `Package.resolved`, gives a warning, and its SBOM says that it is incomplete.
 
 ### Options
 

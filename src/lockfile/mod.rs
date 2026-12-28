@@ -1,49 +1,35 @@
+mod android;
 mod cargo;
 mod deno;
 mod pnpm;
 mod pub_dart;
+mod swift;
 mod terraform;
 
-use crate::address;
 use crate::package::Packages;
+use crate::{address, tracked};
 use std::collections::HashMap;
-use std::path::Path;
 
-/// Adds every package of a lockfile. One that sbomer cannot read is an error, never left out, but for Gradle's, which
-/// is a warning. `named` has the component's named versions.
-pub fn read(
-    file: &str,
-    text: &str,
-    named: &HashMap<String, String>,
-    packages: &mut Packages,
-) -> Result<Option<&'static str>, String> {
-    read_as_written(file, text, named, packages).map_err(address::message)
-}
+/// What Gradle leaves of a build. It lists what the build downloads, tools included, and not what ships.
+pub const VERIFICATION_METADATA: &str = "verification-metadata.xml";
+pub const ANDROID_LIBRARIES: &str = "sdkDependencies.txt";
+pub const SWIFT_PACKAGES: &str = "Package.resolved";
 
-fn read_as_written(
-    file: &str,
-    text: &str,
-    named: &HashMap<String, String>,
-    packages: &mut Packages,
-) -> Result<Option<&'static str>, String> {
-    match Path::new(file).file_name().and_then(|name| name.to_str()) {
-        Some("Cargo.lock") => cargo::read(text, packages)?,
-        Some("deno.lock") => deno::read(text, packages)?,
-        Some("pnpm-lock.yaml") => pnpm::read(text, packages)?,
-        Some("pubspec.lock") => pub_dart::read(text, named, packages)?,
-        Some(".terraform.lock.hcl") => terraform::read(text, packages)?,
-        Some("verification-metadata.xml") => {
-            packages.direct_is_partial = true;
-            return Ok(Some(
-                "it lists what the build downloads and not what ships, so the SBOM has none of its packages and says \
-                 that it is incomplete",
-            ));
-        }
-        _ => {
-            return Err("sbomer cannot read this lockfile yet, only .terraform.lock.hcl, Cargo.lock, deno.lock, \
-                        pnpm-lock.yaml and pubspec.lock"
-                .to_owned());
-        }
-    }
-    Ok(None)
+/// Adds every package of a lockfile. One that sbomer cannot read is an error, never left out, but for Gradle's
+/// `VERIFICATION_METADATA`, which gives none. `named` has the component's named versions.
+pub fn read(file: &str, text: &str, named: &HashMap<String, String>, packages: &mut Packages) -> Result<(), String> {
+    let read = match tracked::name(file) {
+        "Cargo.lock" => cargo::read(text, packages),
+        "deno.lock" => deno::read(text, packages),
+        "pnpm-lock.yaml" => pnpm::read(text, packages),
+        "pubspec.lock" => pub_dart::read(text, named, packages),
+        ".terraform.lock.hcl" => terraform::read(text, packages),
+        ANDROID_LIBRARIES => android::read(text, packages),
+        SWIFT_PACKAGES => swift::read(text, packages),
+        VERIFICATION_METADATA => Ok(()),
+        _ => Err("sbomer cannot read this lockfile yet, only .terraform.lock.hcl, Cargo.lock, Package.resolved, \
+                  deno.lock, pnpm-lock.yaml, pubspec.lock and sdkDependencies.txt"
+            .to_owned()),
+    };
+    read.map_err(address::message)
 }

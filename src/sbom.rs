@@ -1,12 +1,13 @@
 use crate::config::{Component, Config, FILE, Field, Reference, Target};
 use crate::cyclonedx::Product;
 use crate::dockerfile::{self, Image};
+use crate::lockfile::{ANDROID_LIBRARIES, SWIFT_PACKAGES, VERIFICATION_METADATA};
 use crate::package::{self, Hash, Kind, Package, Packages, Relations, Scope};
 use crate::problem::Problem;
 use crate::reference::{self, Version};
-use crate::{Outcome, cyclonedx, lockfile};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::Path;
+use crate::{Outcome, cyclonedx, lockfile, tracked};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use time::OffsetDateTime;
 
 /// Names of what builds or tests a component and does not ship in it. Any other name is taken as shipping.
@@ -37,13 +38,19 @@ const TOOLS: [&str; 24] = [
     "yarn",
 ];
 
-pub fn run(root: &Path, config: &Config, name: &str, version: Option<&str>) -> Result<Outcome, String> {
+pub fn run(
+    root: &Path,
+    config: &Config,
+    name: &str,
+    version: Option<&str>,
+    added: &[PathBuf],
+) -> Result<Outcome, String> {
     let made = made(std::env::var("SOURCE_DATE_EPOCH").ok().as_deref())?;
     let component = config.components.iter().find(|component| component.name == name).ok_or_else(|| {
         let names: Vec<_> = config.components.iter().map(|component| component.name.as_str()).collect();
         format!("{FILE} has no component `{name}`, only {}", names.join(", "))
     })?;
-    let written = packages(root, component).and_then(|(packages, warnings)| {
+    let written = packages(root, component, added).and_then(|(packages, warnings)| {
         let document = cyclonedx::write(&Product { name, version, made }, &packages);
         document.map(|document| (document, warnings)).map_err(|error| format!("sbomer: {error}\n"))
     });
@@ -61,12 +68,11 @@ fn made(source_date_epoch: Option<&str>) -> Result<OffsetDateTime, String> {
     time.ok_or_else(|| format!("SOURCE_DATE_EPOCH is `{seconds}`, and not the seconds since 1970"))
 }
 
-/// Everything a component names, and the lines that warn of what it does not have. An error is the lines that say all
-/// that is wrong.
-fn packages(root: &Path, component: &Component) -> Result<(Packages, String), String> {
+/// Everything a component names and is added to it, and the lines that warn of what it does not have. An error is the
+/// lines that say all that is wrong.
+fn packages(root: &Path, component: &Component, added: &[PathBuf]) -> Result<(Packages, String), String> {
     let mut packages = Packages::default();
     let mut errors = String::new();
-    let mut warnings = String::new();
     let mut readings = Vec::new();
     for reference in &component.references {
         match reference::read(root, reference) {
@@ -79,11 +85,7 @@ fn packages(root: &Path, component: &Component) -> Result<(Packages, String), St
     for (reference, versions) in &readings {
         let file = reference.file.as_str();
         let added = reference::read_file(root, file).and_then(|text| match &reference.target {
-            Target::Lockfile => {
-                let warning = lockfile::read(file, &text, &named, &mut packages)?;
-                warnings += &warning.map(|warning| format!("sbomer: warning: {file}: {warning}\n")).unwrap_or_default();
-                Ok(())
-            }
+            Target::Lockfile => lockfile::read(file, &text, &named, &mut packages),
             Target::Version { name, field } => {
                 let is_image = dockerfile::is_dockerfile(file) && {
                     let images = images.entry(file).or_insert_with(|| dockerfile::images(&text));
@@ -101,7 +103,40 @@ fn packages(root: &Path, component: &Component) -> Result<(Packages, String), St
             errors += &format!("sbomer: {file}: {error}\n");
         }
     }
+    for file in added {
+        let text = std::fs::read_to_string(file).map_err(|error| error.to_string());
+        let read = text.and_then(|text| lockfile::read(&file.to_string_lossy(), &text, &named, &mut packages));
+        if let Err(error) = read {
+            errors += &format!("sbomer: {}: {error}\n", file.display());
+        }
+    }
+    let warnings = without_native_libraries(component, added);
+    packages.direct_is_partial |= !warnings.is_empty();
     if errors.is_empty() { Ok((packages, warnings)) } else { Err(errors) }
+}
+
+/// A warning for each platform that the component is built for, as far as it says, and whose native libraries it does not
+/// have: no file of a repository lists them until it is built.
+fn without_native_libraries(component: &Component, added: &[PathBuf]) -> String {
+    let declared = component.references.iter().filter(|reference| matches!(reference.target, Target::Lockfile));
+    let declared = declared.map(|reference| tracked::name(&reference.file).to_owned());
+    let added = added.iter().filter_map(|file| Some(file.file_name()?.to_string_lossy().into_owned()));
+    let files: HashSet<String> = declared.chain(added).collect();
+    let is_for_ios = component
+        .references
+        .iter()
+        .any(|reference| matches!(reference.target, Target::Version { .. }) && reference.name() == "xcode");
+    let platforms =
+        [(files.contains(VERIFICATION_METADATA), "Android", ANDROID_LIBRARIES), (is_for_ios, "iOS", SWIFT_PACKAGES)];
+    let missing = platforms.into_iter().filter(|(is_built, _, file)| *is_built && !files.contains(*file));
+    let warning = |(_, platform, file): (bool, &str, &str)| {
+        format!(
+            "sbomer: warning: {}: the native libraries of {platform} are not in the SBOM, which says that it is \
+             incomplete: add the {file} of its build with --add\n",
+            component.name
+        )
+    };
+    missing.map(warning).collect()
 }
 
 /// The version of each name, without an image's variant. A name with several has none.
