@@ -115,7 +115,7 @@ fn the_versions_of_the_other_files_are_pointed_at_too() {
         ),
         (
             "gradle/libs.versions.toml",
-            "[versions]\nkotlin = \"2.3.4\"\nrich = {strictly = \"1.0.0\"}\n[libraries]\na = \"b:c:1.0.0\"\n",
+            "[versions]\nkotlin = \"2.3.4\"\nrich = {strictly = \"1.0.0\"}\n[libraries]\na = {module = \"b:c\", version = \"1.0.0\"}\n",
         ),
     ]);
     let expected = r#"  shop:

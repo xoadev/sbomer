@@ -3,7 +3,7 @@ mod common;
 use common::{repository, sbomer, text};
 use serde_json::{Value, json};
 use std::path::Path;
-use std::process::Output;
+use std::process::{Command, Output, Stdio};
 use tempfile::TempDir;
 
 const CONFIG: &str = r"components:
@@ -129,4 +129,20 @@ fn no_sbomer_yaml_a_wrong_one_and_wrong_usage_exit_with_2() {
         assert!(text(&output.stderr).contains(reason), "{}", text(&output.stderr));
         assert_eq!(output.status.code(), Some(2));
     }
+}
+
+#[test]
+fn a_reader_that_leaves_early_is_not_an_error() {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_sbomer"));
+    let root = example();
+    let mut child = command
+        .args(["list", "--root"])
+        .arg(root.path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    let output = child.wait_with_output().unwrap();
+    assert_eq!((text(&output.stderr), output.status.code()), ("", Some(0)));
 }
