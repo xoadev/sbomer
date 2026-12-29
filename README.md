@@ -10,11 +10,13 @@ is one static binary, with no service, no token and no network.
 ## Install
 
 Each [release](https://github.com/xoadev/sbomer/releases) has a binary for Linux on `x86_64` and on
-`aarch64`, as `uname -m` names them. With [`gh`](https://cli.github.com):
+`aarch64`, as `uname -m` names them. With [`gh`](https://cli.github.com) 2.51 or later, the first
+that can say which workflow signs:
 
 ```sh
 gh release download --repo xoadev/sbomer --pattern "sbomer-*-linux-$(uname -m)" --output sbomer
-gh attestation verify sbomer --repo xoadev/sbomer
+gh attestation verify sbomer --repo xoadev/sbomer \
+  --signer-workflow xoadev/xoa-base/.github/workflows/release.yml
 install -D -m 0755 sbomer ~/.local/bin/sbomer
 ```
 
