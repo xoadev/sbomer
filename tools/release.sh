@@ -25,7 +25,7 @@ cat >release/notes.md <<NOTES
   Linux.
 - \`SHA256SUMS\`: to check what you downloaded.
 
-\`gh attestation verify sbomer-$VERSION-linux-x86_64 --repo xoadev/sbomer\` says it was built by this repository's
-release workflow.
+\`gh attestation verify sbomer-$VERSION-linux-x86_64 --repo xoadev/sbomer --signer-workflow xoadev/xoa-base/.github/workflows/release.yml\`
+says that it was built from this repository, by the release workflow of xoa-base that it calls.
 NOTES
 ls -l release
