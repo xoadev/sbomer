@@ -1,5 +1,6 @@
 //! The files git tracks, and which of them carry versions.
 
+use crate::pattern::pattern;
 use regex::Regex;
 use std::io::ErrorKind;
 use std::path::Path;
@@ -45,8 +46,7 @@ const TOOL_FILES: [&str; 8] = [
     "rust-toolchain.toml",
 ];
 
-static COMPOSE_FILE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(?:docker-)?compose(?:\.[^/]+)?\.ya?ml$").expect("a fixed expression"));
+static COMPOSE_FILE: LazyLock<Regex> = LazyLock::new(|| pattern(r"^(?:docker-)?compose(?:\.[^/]+)?\.ya?ml$"));
 
 pub fn is_lockfile(file: &str) -> bool {
     LOCKFILES.contains(&name(file))

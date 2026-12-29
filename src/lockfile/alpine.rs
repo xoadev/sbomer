@@ -4,6 +4,7 @@
 
 use crate::address;
 use crate::package::{self, Identity, Kind, Package, Packages, Relations};
+use crate::pattern::pattern;
 use regex::Regex;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::LazyLock;
@@ -27,7 +28,7 @@ const REPEATED_FIELDS: &str = "FMRZa";
 /// What `apk` writes of the package that `apk add --virtual` makes up to name others together.
 const VIRTUAL: &str = "T:virtual meta package";
 
-static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9._+~-]+$").expect("a fixed expression"));
+static WORD: LazyLock<Regex> = LazyLock::new(|| pattern(r"^[A-Za-z0-9._+~-]+$"));
 
 #[derive(Default)]
 struct Installed<'text> {
@@ -187,8 +188,7 @@ p:either
 ";
 
     fn read(text: &str) -> Result<Packages, String> {
-        let mut packages = Packages::default();
-        super::read(text, &mut packages).map(|()| packages)
+        Packages::read_by(super::read, text)
     }
 
     #[test]

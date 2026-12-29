@@ -2,6 +2,7 @@
 //! ask for is followed from them.
 
 use crate::address::{self, Address};
+use crate::graph;
 use crate::package::{Hash, Identity, Kind, Origin, Package, Packages, Relations, Scope};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
@@ -80,13 +81,13 @@ impl Lockfile {
         }
         let (shipped, development) = self.asked()?;
         let direct: HashSet<&str> = shipped.iter().chain(&development).copied().collect();
-        let shipped = self.reachable(shipped)?;
-        let development = self.reachable(development)?;
+        let next = |key: &str| self.needs(&self.snapshots[key]);
+        let shipped = graph::reachable(shipped, next)?;
+        let development = graph::reachable(development, next)?;
         for (key, snapshot) in &self.snapshots {
-            let only_development = development.contains(key.as_str()) && !shipped.contains(key.as_str());
             let mut package = self.package(key)?;
             package.direct = direct.contains(key.as_str());
-            package.scope = if only_development { Scope::Excluded } else { Scope::Required };
+            package.scope = Scope::of(&key.as_str(), &shipped, &development);
             for needed in self.needs(snapshot)? {
                 package.needs.insert(self.package(needed)?.purl);
             }
@@ -139,19 +140,6 @@ impl Lockfile {
         found
             .map(|(key, _)| key.as_str())
             .ok_or_else(|| format!("`{name}` {} is asked for and not in `snapshots`", address::key(version)))
-    }
-
-    fn reachable<'lockfile>(
-        &'lockfile self,
-        mut pending: Vec<&'lockfile str>,
-    ) -> Result<HashSet<&'lockfile str>, String> {
-        let mut reached = HashSet::new();
-        while let Some(key) = pending.pop() {
-            if reached.insert(key) {
-                pending.extend(self.needs(&self.snapshots[key])?);
-            }
-        }
-        Ok(reached)
     }
 
     /// The package of a snapshot, before what the importers say of it.
@@ -280,8 +268,7 @@ snapshots:
 ";
 
     fn read(text: &str) -> Result<Packages, String> {
-        let mut packages = Packages::default();
-        super::read(text, &mut packages).map(|()| packages)
+        Packages::read_by(super::read, text)
     }
 
     #[test]

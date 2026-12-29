@@ -2,6 +2,7 @@
 
 use crate::address::Address;
 use crate::package::{Hash, Identity, Kind, Origin, Package, Packages, Relations};
+use crate::pattern::pattern;
 use regex::Regex;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -70,10 +71,6 @@ static VERSIONED: LazyLock<Regex> = LazyLock::new(|| pattern(r"^https?://([^/?]+
 static GITHUB_FILE: LazyLock<Regex> = LazyLock::new(|| {
     pattern(r"^https://raw\.githubusercontent\.com/([^/]+/[^/]+)/(?:refs/tags/)?(v?\d[^/]*|[0-9a-f]{40})/")
 });
-
-fn pattern(expression: &str) -> Regex {
-    Regex::new(expression).expect("a fixed expression")
-}
 
 pub fn read(text: &str, packages: &mut Packages) -> Result<(), String> {
     #[derive(Deserialize)]
@@ -273,8 +270,7 @@ mod tests {
 }"#;
 
     fn read(text: &str) -> Result<Packages, String> {
-        let mut packages = Packages::default();
-        super::read(text, &mut packages).map(|()| packages)
+        Packages::read_by(super::read, text)
     }
 
     #[test]

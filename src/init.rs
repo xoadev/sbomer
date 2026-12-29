@@ -3,6 +3,7 @@
 use crate::address::Address;
 use crate::config::{self, Component, Config, FILE, Reference, Target};
 use crate::package;
+use crate::pattern::pattern;
 use crate::problem::{Kind, Problem};
 use crate::reference::{self, Version};
 use crate::{Outcome, action, check, dockerfile, document, tracked};
@@ -25,8 +26,7 @@ const ALIASES: [(&str, &str); 3] = [("golang", "go"), ("nodejs", "node"), ("rust
 const SHARED_TOOLS: [&str; 12] =
     ["bun", "deno", "flutter", "go", "gradle", "java", "node", "php", "playwright", "python", "ruby", "rust"];
 
-static TOOL_VERSION: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?m)^([^#\s]\S*)[ \t]+\S").expect("a fixed expression"));
+static TOOL_VERSION: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?m)^([^#\s]\S*)[ \t]+\S"));
 
 pub fn run(root: &Path) -> Result<Outcome, String> {
     let path = root.join(FILE);
@@ -402,9 +402,8 @@ fn yaml(config: &Config) -> String {
 
 /// A YAML string, with quotes when any reader of YAML could take it for something else: a number, a date or a boolean.
 fn scalar(value: &str) -> String {
-    static PLAIN: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^(?:[A-Za-z_/]|\.[^0-9])[A-Za-z0-9_./@+$^?*|=(){}\[\]\\#:-]*$").expect("a fixed expression")
-    });
+    static PLAIN: LazyLock<Regex> =
+        LazyLock::new(|| pattern(r"^(?:[A-Za-z_/]|\.[^0-9])[A-Za-z0-9_./@+$^?*|=(){}\[\]\\#:-]*$"));
     const RESERVED: [&str; 11] = ["null", "true", "false", "yes", "no", "on", "off", "y", "n", ".inf", ".nan"];
     let is_reserved = RESERVED.contains(&value.to_ascii_lowercase().as_str());
     let is_plain = PLAIN.is_match(value) && !value.ends_with(':') && !is_reserved;

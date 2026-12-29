@@ -1,5 +1,6 @@
 use crate::config::{Config, Exception, FILE, Field, Reference, Target};
 use crate::dockerfile::{self, Image};
+use crate::pattern::pattern;
 use crate::problem::{Kind, Problem};
 use crate::reference::{self, Version};
 use crate::{JSON_FORMAT, Outcome, action, tracked};
@@ -14,10 +15,6 @@ static MOVING_NAME: LazyLock<Regex> = LazyLock::new(|| pattern(r"^(?:latest|stab
 /// Up to four digits: a longer number is a date or a build, which does not move.
 static ONLY_MAJOR: LazyLock<Regex> = LazyLock::new(|| pattern(r"^v?\d{1,4}(?:-\D*)?$"));
 static RANGE: LazyLock<Regex> = LazyLock::new(|| pattern(r"^[~^<>!(\[]|[*|,\s]|\.[xX+](?:\.|$)"));
-
-fn pattern(expression: &str) -> Regex {
-    Regex::new(expression).expect("a fixed expression")
-}
 
 /// A reference that is not broken, and what it reads.
 struct Reading<'config> {

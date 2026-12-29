@@ -4,6 +4,7 @@
 
 use crate::address::Address;
 use crate::package::{Identity, Kind, Origin, Package, Packages};
+use crate::pattern::pattern;
 use regex::Regex;
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
@@ -13,10 +14,6 @@ static VERSION: LazyLock<Regex> = LazyLock::new(|| pattern(r#"^version\s*=\s*"([
 static OTHER: LazyLock<Regex> = LazyLock::new(|| {
     pattern(r#"^(?:|#.*|constraints\s*=\s*"[^"]*"|hashes\s*=\s*\[(?:"[^"]*",?\s*)*\]?|"[^"]*",?|\])$"#)
 });
-
-fn pattern(expression: &str) -> Regex {
-    Regex::new(expression).expect("a fixed expression")
-}
 
 pub fn read(text: &str, packages: &mut Packages) -> Result<(), String> {
     let mut open: Option<(&str, &str, Option<&str>)> = None;
@@ -68,8 +65,7 @@ provider "registry.example/acme/random" {
 "#;
 
     fn read(text: &str) -> Result<Packages, String> {
-        let mut packages = Packages::default();
-        super::read(text, &mut packages).map(|()| packages)
+        Packages::read_by(super::read, text)
     }
 
     #[test]
@@ -93,6 +89,7 @@ provider "registry.example/acme/random" {
         for (from, to, reason) in [
             ("provider \"registry.example/acme/random\"", "module \"other\"", "line 12: `module \"other\" {`"),
             ("  constraints", "  protocol", "line 5: `protocol = \"~> 1.2\"`"),
+            ("]\n}\n", "]\n", "line 11: `provider"),
             ("  version = \"4.5.6\"\n", "", "registry.example/acme/random has no version"),
             ("\"4.5.6\"\n}\n", "\"4.5.6\"\n", "registry.example/acme/random has no end"),
         ] {

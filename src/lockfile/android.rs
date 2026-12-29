@@ -4,6 +4,7 @@
 
 use crate::address::Address;
 use crate::package::{Hash, Identity, Kind, Origin, Package, Packages, Relations};
+use crate::reference::line_at;
 use regex::bytes::Regex;
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
@@ -112,10 +113,7 @@ impl Message {
         while !rest.is_empty() {
             let start = text.len() - rest.len();
             // Counted only for an error: a file can have many thousand tokens.
-            let unknown = || {
-                let line = text.as_bytes()[..start].iter().filter(|byte| **byte == b'\n').count() + 1;
-                format!("sbomer does not know the format of its line {line}")
-            };
+            let unknown = || format!("sbomer does not know the format of its line {}", line_at(text, start));
             let token = TOKEN.captures(rest).ok_or_else(unknown)?;
             rest = &rest[token[0].len()..];
             let mut value = None;
@@ -296,8 +294,7 @@ repositories {
 "#;
 
     fn read(text: &str) -> Result<Packages, String> {
-        let mut packages = Packages::default();
-        super::read(text, &mut packages).map(|()| packages)
+        Packages::read_by(super::read, text)
     }
 
     #[test]
@@ -356,6 +353,23 @@ repositories {
             let error = read(&changed).err().unwrap();
             assert!(error.contains(reason), "{error}");
         }
+    }
+
+    #[test]
+    fn every_escape_of_a_string_is_its_byte() {
+        let written = br#"a\a\b\t\n\v\f\r\\\'\"\?\0\12\377\x9\xfF"#;
+        let bytes = [b'a', 7, 8, 9, 10, 11, 12, 13, b'\\', b'\'', b'"', b'?', 0, 10, 255, 9, 255];
+        assert_eq!(unescaped(written).as_deref(), Some(&bytes[..]));
+        for wrong in [&br"\"[..], br"\x", br"\q", br"\400"] {
+            assert_eq!(unescaped(wrong), None);
+        }
+    }
+
+    #[test]
+    fn a_library_of_which_nothing_is_known_is_an_error() {
+        assert_eq!(read("library { }").err().as_deref(), Some("library 0: it has neither coordinates nor a hash"));
+        let two_names = "library library { }";
+        assert_eq!(read(two_names).err().as_deref(), Some("sbomer does not know the format of its line 1"));
     }
 
     #[test]

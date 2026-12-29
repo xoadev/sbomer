@@ -3,6 +3,7 @@
 
 use crate::dockerfile::{self, Image};
 use crate::document::{self, Format};
+use crate::pattern::pattern;
 use crate::{reference, tracked};
 use regex::Regex;
 use serde_json::Value;
@@ -22,9 +23,8 @@ pub struct Use {
 /// Whether the version of an action always means the same: a whole commit, or a number with two parts at least, which
 /// its author does not move. A branch and a short commit can have a number too.
 pub fn is_pinned(version: &str) -> bool {
-    static PINNED: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^(?:[0-9a-f]{40}|[0-9a-f]{64}|v?\d+(?:\.\d+)+(?:[-+][\w.+-]+)?)$").expect("a fixed expression")
-    });
+    static PINNED: LazyLock<Regex> =
+        LazyLock::new(|| pattern(r"^(?:[0-9a-f]{40}|[0-9a-f]{64}|v?\d+(?:\.\d+)+(?:[-+][\w.+-]+)?)$"));
     PINNED.is_match(version)
 }
 

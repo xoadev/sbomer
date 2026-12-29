@@ -1,7 +1,10 @@
 //! The images a Dockerfile takes from outside, and where it writes the version of each.
 
-use crate::reference::BYTE_ORDER_MARK;
-use regex::Regex;
+use crate::graph;
+use crate::pattern::pattern;
+use crate::reference::{BYTE_ORDER_MARK, line_at};
+use crate::shell::{self, Install};
+use regex::{Captures, Regex};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::Path;
@@ -14,24 +17,8 @@ static COPY_FROM: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?i)^(?:COPY|ADD)
 static MOUNT_FROM: LazyLock<Regex> = LazyLock::new(|| pattern(r"--mount=(?:\S*,)?from=([^\s,]+)"));
 /// A whole word: `<<<` is a string for the command, and the `<<` of `$((1<<2))` is inside a word.
 static HEREDOC: LazyLock<Regex> = LazyLock::new(|| pattern(r#"^\d*<<(-?)["']?([^<"']+)["']?$"#));
-static DELETE: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?:^|[\s;&|(/])apk\s(?:[^;&|\n]*?\s)?del\s"));
-/// `>`, and the file is the next word.
-static REDIRECTION: LazyLock<Regex> = LazyLock::new(|| pattern(r"^\d*(?:>{1,2}|<)$"));
-/// `2>/dev/null`.
-static REDIRECTED: LazyLock<Regex> = LazyLock::new(|| pattern(r"^\d*[<>]"));
 static RUN: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?i)^RUN\s"));
-/// A system's package manager as a command, and its verb as a word of the same command, whatever is between them. The
-/// commas and the quotes are those of the exec form.
-static INSTALL: LazyLock<Regex> = LazyLock::new(|| {
-    let (before, between) = (r#"(?:^|[\s;&|()'"`/])"#, r#"[ \t",'](?:[^;&|\n]*?[ \t",'])??"#);
-    let after = r#"(?:$|[\s;&|()'",`])"#;
-    pattern(&format!("{before}(?:(apk){between}(add)|(apt-get|apt|microdnf|dnf|yum){between}(install)){after}"))
-});
 static VARIABLE: LazyLock<Regex> = LazyLock::new(|| pattern(r"\$(?:(\w+)|\{(\w+)(?::?-([^}]*))?\})"));
-
-fn pattern(expression: &str) -> Regex {
-    Regex::new(expression).expect("a fixed expression")
-}
 
 pub fn is_dockerfile(file: &str) -> bool {
     let name = Path::new(file).file_name().and_then(|name| name.to_str()).unwrap_or_default().to_ascii_lowercase();
@@ -84,20 +71,8 @@ struct Stage {
 pub struct Dockerfile {
     /// Every image from outside, in order: the bases of the stages, and what is copied or mounted from an image.
     pub images: Vec<Image>,
-    /// Where a stage that ends in the image installs packages of its system, which only the build knows.
-    pub installs: Vec<Install>,
-}
-
-pub const ALPINE_INSTALL: &str = "apk add";
-
-pub struct Install {
-    pub line: usize,
-    /// `apk add`.
-    pub command: String,
-    /// The packages that it names, for `ALPINE_INSTALL`, without their versions.
-    pub names: Vec<String>,
-    /// The words that only the build can tell the packages of.
-    pub variables: Vec<String>,
+    /// Where a stage that ends in the image installs packages of its system, which only the build knows, each with its line.
+    pub installs: Vec<(usize, Install)>,
 }
 
 /// The images a name stands for: those with that full name, or else those whose last part it is.
@@ -116,190 +91,109 @@ pub fn images(text: &str) -> Vec<Image> {
 
 /// A variable with no default before the first FROM stays as it is written.
 pub fn read(text: &str) -> Dockerfile {
-    let mut images = Vec::new();
-    let mut arguments: HashMap<&str, Expanded> = HashMap::new();
-    let mut stages: Vec<Stage> = Vec::new();
-    // The stage of each image that is copied into it or its base, and not only mounted for a RUN.
-    let mut stage_of: Vec<Option<usize>> = Vec::new();
-    let mut installs: Vec<(Option<usize>, Install)> = Vec::new();
-    for Instruction { start, text: instruction, heredocs } in instructions(text) {
-        let in_text = |found: regex::Match<'_>| start + found.start()..start + found.end();
-        if let Some(from) = FROM.captures(&instruction) {
-            let reference =
-                Expanded::new(text, in_text(from.get(1).expect("FROM's group 1 always matches")), &arguments);
-            let base = stage_named(&stages, &reference.text);
-            if reference.text != "scratch" && base.is_none() {
-                images.push(reference.image());
-                stage_of.push(Some(stages.len()));
-            }
-            stages.push(Stage { name: from.get(2).map(|name| name.as_str().to_lowercase()), base, copies: Vec::new() });
-        } else if ARG.is_match(&instruction) {
-            for argument in DEFAULT.captures_iter(&instruction).filter(|_| stages.is_empty()) {
-                let name = in_text(argument.get(1).expect("the name always matches"));
-                let default = argument.iter().skip(2).flatten().next().expect("one of the values always matches");
-                let default = Expanded::new(text, in_text(default), &arguments);
-                arguments.insert(&text[name], default);
-            }
+    let mut reader = Reader { text, ..Reader::default() };
+    for instruction in instructions(text) {
+        if let Some(from) = FROM.captures(&instruction.text) {
+            reader.stage(&instruction, &from);
+        } else if ARG.is_match(&instruction.text) {
+            reader.arguments(&instruction);
         } else {
-            let current = stages.len().checked_sub(1);
-            let copied = COPY_FROM.captures_iter(&instruction).map(|copied| (copied, current));
-            let mounted = MOUNT_FROM.captures_iter(&instruction).map(|mounted| (mounted, None));
-            for (source, stage) in copied.chain(mounted) {
-                let source = source.get(1).expect("the group always matches");
-                let number = source.as_str().parse().ok();
-                if let Some(copied) = number.or_else(|| stage_named(&stages, source.as_str())) {
-                    if let Some(stage) = stage {
-                        stages[stage].copies.push(copied);
-                    }
-                } else {
-                    let image = Expanded::new(text, in_text(source), &HashMap::new()).image();
-                    images.push(Image { takes_variables: false, ..image });
-                    stage_of.push(stage);
-                }
-            }
-            for (part, start) in [(instruction.as_str(), start), (&text[heredocs.clone()], heredocs.start)] {
-                let shell = without_comments(part);
-                let found = INSTALL.captures_iter(&shell).filter(|_| RUN.is_match(&instruction));
-                for command in found {
-                    let tool = command.get(1).or(command.get(3)).expect("one of the tools always matches");
-                    let verb = command.get(2).or(command.get(4)).expect("a tool has its verb");
-                    let line = text[..start + tool.start()].matches('\n').count() + 1;
-                    let install = Install {
-                        line,
-                        command: format!("{} {}", tool.as_str(), verb.as_str()),
-                        names: Vec::new(),
-                        variables: Vec::new(),
-                    };
-                    let install = if install.command == ALPINE_INSTALL {
-                        AlpineCommand::parse(&shell[tool.end()..], "add").install(install, &shell[verb.end()..])
-                    } else {
-                        Some(install)
-                    };
-                    installs.extend(install.map(|install| (current, install)));
-                }
+            reader.sources(&instruction);
+            if RUN.is_match(&instruction.text) {
+                reader.installs(&instruction);
             }
         }
     }
-    let shipping = shipping(&stages);
-    for (image, stage) in images.iter_mut().zip(stage_of) {
-        image.ships = stage.is_some_and(|stage| shipping.contains(&stage));
-    }
-    let installs = installs.into_iter().filter(|(stage, _)| stage.is_some_and(|stage| shipping.contains(&stage)));
-    Dockerfile { images, installs: installs.map(|(_, install)| install).collect() }
+    reader.finish()
 }
 
-/// An `apk add` or an `apk del`.
+/// What is known of a Dockerfile while its instructions are read in order.
 #[derive(Default)]
-struct AlpineCommand {
-    /// Its words that are neither options nor files.
-    names: Vec<String>,
-    /// The name that `add` gives to all of them.
-    group: Option<String>,
+struct Reader<'text> {
+    text: &'text str,
+    /// The defaults of those before the first FROM.
+    arguments: HashMap<&'text str, Expanded>,
+    stages: Vec<Stage>,
+    /// Each with the stage that starts from it or copies from it, or none when it is only mounted for a RUN.
+    images: Vec<(Option<usize>, Image)>,
+    /// Each with its stage.
+    installs: Vec<(Option<usize>, (usize, Install))>,
 }
 
-impl AlpineCommand {
-    /// The options whose value is the next word.
-    const WITH_VALUE: [&str; 14] = [
-        "-X",
-        "--repository",
-        "-p",
-        "--root",
-        "-t",
-        "--virtual",
-        "--arch",
-        "--cache-dir",
-        "--cache-max-age",
-        "--keys-dir",
-        "--progress-fd",
-        "--repositories-file",
-        "--timeout",
-        "--wait",
-    ];
+impl Reader<'_> {
+    fn current_stage(&self) -> Option<usize> {
+        self.stages.len().checked_sub(1)
+    }
 
-    /// From what follows `apk`, up to the end of the command.
-    fn parse(shell: &str, verb: &str) -> Self {
-        let command = shell.split([';', '&', '|', '\n', ')']).next().unwrap_or_default();
-        let mut words = command.split(|character: char| character.is_whitespace() || "\",'[]".contains(character));
-        let mut found = AlpineCommand::default();
-        let mut has_verb = false;
-        while let Some(word) = words.next() {
-            let mut value = || words.by_ref().find(|word| !word.is_empty());
-            if let Some(group) = word.strip_prefix("--virtual=") {
-                found.group = Some(group.to_owned());
-            } else if ["-t", "--virtual"].contains(&word) {
-                found.group = value().map(str::to_owned);
-            } else if Self::WITH_VALUE.contains(&word) || REDIRECTION.is_match(word) {
-                value();
-            } else if word == verb && !has_verb {
-                has_verb = true;
-            } else if !word.is_empty() && !word.starts_with('-') && !REDIRECTED.is_match(word) && !is_file(word) {
-                found.names.push(word.split(['=', '<', '>', '~', '@']).next().unwrap_or(word).to_owned());
+    fn stage(&mut self, instruction: &Instruction, from: &Captures) {
+        let written = instruction.in_file(from.get(1).expect("FROM's group 1 always matches"));
+        let reference = Expanded::new(self.text, written, &self.arguments);
+        let base = stage_named(&self.stages, &reference.text);
+        if reference.text != "scratch" && base.is_none() {
+            self.images.push((Some(self.stages.len()), reference.image()));
+        }
+        let name = from.get(2).map(|name| name.as_str().to_lowercase());
+        self.stages.push(Stage { name, base, copies: Vec::new() });
+    }
+
+    fn arguments(&mut self, instruction: &Instruction) {
+        if !self.stages.is_empty() {
+            return;
+        }
+        for argument in DEFAULT.captures_iter(&instruction.text) {
+            let name = instruction.in_file(argument.get(1).expect("the name always matches"));
+            let default = argument.iter().skip(2).flatten().next().expect("one of the values always matches");
+            let default = Expanded::new(self.text, instruction.in_file(default), &self.arguments);
+            self.arguments.insert(&self.text[name], default);
+        }
+    }
+
+    /// What it copies or mounts from another stage or from an image.
+    fn sources(&mut self, instruction: &Instruction) {
+        let stage = self.current_stage();
+        let copied = COPY_FROM.captures_iter(&instruction.text).map(|copied| (copied, stage));
+        let mounted = MOUNT_FROM.captures_iter(&instruction.text).map(|mounted| (mounted, None));
+        for (source, stage) in copied.chain(mounted) {
+            let source = source.get(1).expect("the group always matches");
+            let number = source.as_str().parse().ok();
+            if let Some(copied) = number.or_else(|| stage_named(&self.stages, source.as_str())) {
+                if let Some(stage) = stage {
+                    self.stages[stage].copies.push(copied);
+                }
+            } else {
+                let image = Expanded::new(self.text, instruction.in_file(source), &HashMap::new()).image();
+                self.images.push((stage, Image { takes_variables: false, ..image }));
             }
         }
-        found
     }
 
-    /// What it leaves installed once the commands after it in the same `RUN` have deleted their own, if it is something.
-    fn install(self, install: Install, after: &str) -> Option<Install> {
-        let deleted = DELETE.find_iter(after).flat_map(|delete| Self::parse(&after[delete.end()..], "").names);
-        let deleted: HashSet<String> = deleted.collect();
-        let had_names = !self.names.is_empty();
-        let is_deleted = self.group.is_some_and(|group| deleted.contains(&group));
-        let left = self.names.into_iter().filter(|name| !is_deleted && !deleted.contains(name));
-        let (variables, names): (Vec<_>, Vec<_>) = left.partition(|name| name.contains(['$', '`']));
-        let is_all_deleted = had_names && names.is_empty() && variables.is_empty();
-        (!is_all_deleted).then_some(Install { names, variables, ..install })
+    fn installs(&mut self, instruction: &Instruction) {
+        let heredocs = instruction.heredocs.clone();
+        let parts = [(instruction.text.as_str(), instruction.start), (&self.text[heredocs.clone()], heredocs.start)];
+        for (shell, start) in parts {
+            for install in shell::installs(shell) {
+                let line = line_at(self.text, start + install.offset);
+                self.installs.push((self.current_stage(), (line, install)));
+            }
+        }
     }
-}
 
-/// A package's file, which `apk` takes only with a path or its extension.
-fn is_file(word: &str) -> bool {
-    !word.contains('$') && (word.contains('/') || word.ends_with(".apk"))
-}
-
-/// The commands of a shell, each byte in its place, with spaces for the comments and for what continues a line.
-fn without_comments(shell: &str) -> String {
-    let mut quote = None;
-    let mut in_comment = false;
-    let mut before = ' ';
-    let mut text = String::with_capacity(shell.len());
-    let mut characters = shell.chars().peekable();
-    while let Some(character) = characters.next() {
-        in_comment = in_comment && character != '\n';
-        if character == '\\' && !in_comment && quote != Some('\'') {
-            let escaped = characters.next_if(|next| *next != '\r');
-            let is_line = escaped.is_none_or(|escaped| escaped == '\n');
-            text.push(if is_line { ' ' } else { character });
-            text.extend(escaped.map(|escaped| if escaped == '\n' { ' ' } else { escaped }));
-            before = if is_line { ' ' } else { 'x' };
-            continue;
-        }
-        match quote {
-            Some(open) if open == character => quote = None,
-            None if !in_comment && matches!(character, '"' | '\'') => quote = Some(character),
-            None if character == '#' && (before.is_whitespace() || ";&|(".contains(before)) => in_comment = true,
-            _ => {}
-        }
-        if in_comment {
-            text.extend(std::iter::repeat_n(' ', character.len_utf8()));
-        } else {
-            text.push(character);
-        }
-        before = character;
+    fn finish(self) -> Dockerfile {
+        let shipping = shipping(&self.stages);
+        let ships = |stage: Option<usize>| stage.is_some_and(|stage| shipping.contains(&stage));
+        let images = self.images.into_iter().map(|(stage, image)| Image { ships: ships(stage), ..image });
+        let installs = self.installs.into_iter().filter(|(stage, _)| ships(*stage)).map(|(_, install)| install);
+        Dockerfile { images: images.collect(), installs: installs.collect() }
     }
-    text
 }
 
 /// The last stage, and those it takes something from, directly or through another.
 fn shipping(stages: &[Stage]) -> HashSet<usize> {
-    let mut found = HashSet::new();
-    let mut pending: Vec<_> = stages.len().checked_sub(1).into_iter().collect();
-    while let Some(index) = pending.pop() {
-        if let Some(stage) = stages.get(index).filter(|_| found.insert(index)) {
-            pending.extend(stage.base.iter().chain(&stage.copies));
-        }
-    }
-    found
+    let sources = |index: usize| {
+        let stage = stages.get(index).into_iter();
+        Ok(stage.flat_map(|stage| stage.base.iter().chain(&stage.copies)).copied())
+    };
+    graph::reachable(stages.len().checked_sub(1).into_iter().collect(), sources).expect("a stage is always read")
 }
 
 /// The image that a reference on its own names, with its variables that have a default replaced.
@@ -318,6 +212,12 @@ struct Instruction {
     text: String,
     /// The bytes of the heredocs after it.
     heredocs: Range<usize>,
+}
+
+impl Instruction {
+    fn in_file(&self, found: regex::Match<'_>) -> Range<usize> {
+        self.start + found.start()..self.start + found.end()
+    }
 }
 
 /// The instructions, apart from the heredocs after them: a `FROM` inside a RUN or a heredoc is not one.
@@ -515,6 +415,12 @@ mod tests {
     }
 
     #[test]
+    fn an_argument_of_a_stage_is_not_for_the_next_from() {
+        let text = "ARG V=1.2.3\nFROM node:$V\nARG V=4.5.6\nFROM deno:$V\n";
+        assert_eq!(found(text), [image("node", "1.2.3", "1.2.3"), image("deno", "1.2.3", "1.2.3")]);
+    }
+
+    #[test]
     fn an_argument_can_use_the_ones_before_it() {
         let text = "ARG V=1.2.3\nARG V=$V\nARG BASE=node:${V}-slim\nARG LOST=a:$UNSET\nFROM $BASE\nFROM $LOST\n";
         assert_eq!(found(text), [image("node", "1.2.3-slim", "1.2.3"), image("a", "$UNSET", "$UNSET")]);
@@ -567,7 +473,7 @@ mod tests {
     #[test]
     fn what_a_stage_that_ships_installs_is_found_in_its_line() {
         let installs = |text: &str| {
-            let installs = read(text).installs.into_iter().map(|install| (install.line, install.command));
+            let installs = read(text).installs.into_iter().map(|(line, install)| (line, install.command));
             installs.collect::<Vec<_>>()
         };
         for (run, line, command) in [
@@ -608,35 +514,6 @@ mod tests {
         ] {
             assert_eq!(installs(&format!("FROM a:1\n{run}\n")), [], "{run}");
         }
-    }
-
-    #[test]
-    fn the_packages_that_an_apk_add_names_are_found() {
-        for (run, names, variables) in [
-            ("apk add openssh", vec!["openssh"], vec![]),
-            ("apk add -U --no-cache 'a=1.2.3-r0' \"b>1\" c@edge d~2 && e", vec!["a", "b", "c", "d"], vec![]),
-            ("apk --repository http://h.example/a -X b add c > /dev/null 2>&1", vec!["c"], vec![]),
-            ("apk add --virtual .deps a b \\\n  c; true", vec!["a", "b", "c"], vec![]),
-            ("apk add ./a.apk b.apk /c/d e", vec!["e"], vec![]),
-            ("apk add a $PACKAGES ${B}=1", vec!["a"], vec!["$PACKAGES", "${B}"]),
-            ("apk add a b && make && apk del b", vec!["a"], vec![]),
-            ("apk add -t .deps a; apk add b; apk --no-cache del .other", vec!["a"], vec![]),
-        ] {
-            let install = &read(&format!("FROM a:1\nRUN {run}\n")).installs[0];
-            assert_eq!(
-                (&install.names, &install.variables),
-                (
-                    &names.iter().map(|name| (*name).to_owned()).collect(),
-                    &variables.iter().map(|name| (*name).to_owned()).collect()
-                ),
-                "{run}"
-            );
-        }
-        for run in ["apk add --virtual .deps gcc && make && apk del .deps", "apk add gcc; make; apk del --purge gcc"] {
-            assert!(read(&format!("FROM a:1\nRUN {run}\n")).installs.is_empty(), "{run}");
-        }
-        let exec = read("FROM a:1\nRUN [\"apk\", \"add\", \"a\"]\n");
-        assert_eq!(exec.installs[0].names, ["a"]);
     }
 
     #[test]

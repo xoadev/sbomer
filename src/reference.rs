@@ -1,6 +1,7 @@
 //! Reads the version a reference points at.
 
 use crate::config::{Field, Reference, Target};
+use crate::pattern::pattern;
 use crate::{address, dockerfile, document, tracked};
 use regex::Regex;
 use serde::Serialize;
@@ -31,13 +32,18 @@ pub struct Position {
     pub text: String,
 }
 
+/// The line of a byte of a text, from 1.
+pub fn line_at(text: &str, offset: usize) -> usize {
+    text.as_bytes()[..offset].iter().filter(|byte| **byte == b'\n').count() + 1
+}
+
 impl Position {
     fn new(text: &str, bytes: &Range<usize>) -> Self {
         let before = &text[..bytes.start];
         let before = before.strip_prefix(BYTE_ORDER_MARK).unwrap_or(before);
         let line_start = before.rfind('\n').map_or(0, |newline| newline + 1);
         Position {
-            line: before.matches('\n').count() + 1,
+            line: line_at(text, bytes.start),
             column: before[line_start..].chars().count() + 1,
             start: bytes.start,
             end: bytes.end,
@@ -184,7 +190,7 @@ fn matches(text: &str, expression: &Regex) -> Vec<Found> {
 static NUMBERED_TAG: LazyLock<Regex> = LazyLock::new(|| {
     let pre_release = "alpha|beta|canary|ea|next|nightly|pre|preview|rc|snapshot";
     let tag = format!(r"(?i)^(v?\d[^-@]*(?:-(?:{pre_release})[.\d]*)?)(?:[-@]|$)");
-    Regex::new(&tag).expect("a fixed expression")
+    pattern(&tag)
 });
 
 /// `1.2.3` for `1.2.3-slim@sha256:…`, but `1.2.3-rc.1` is a version of its own. A tag that is no number (`nonroot`) has

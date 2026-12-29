@@ -5,13 +5,17 @@ mod config;
 mod cyclonedx;
 mod dockerfile;
 mod document;
+mod graph;
 mod init;
 mod list;
 mod lockfile;
+mod missing;
 mod package;
+mod pattern;
 mod problem;
 mod reference;
 mod sbom;
+mod shell;
 mod tracked;
 
 use clap::builder::NonEmptyStringValueParser;

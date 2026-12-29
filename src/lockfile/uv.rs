@@ -3,6 +3,7 @@
 //! and a wheel per platform: none is the package's.
 
 use crate::address::{Address, LOCAL};
+use crate::graph;
 use crate::package::{Identity, Kind, Origin, Package, Packages, Relations, Scope};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -94,10 +95,9 @@ pub fn read(text: &str, packages: &mut Packages) -> Result<(), String> {
     let shipped = lockfile.reachable(shipped)?;
     let development = lockfile.reachable(development)?;
     for (index, locked) in lockfile.packages.iter().enumerate() {
-        let only_development = development.contains(&index) && !shipped.contains(&index);
         packages.add(Package {
             direct: direct.contains(&index),
-            scope: if only_development { Scope::Excluded } else { Scope::Required },
+            scope: Scope::of(&index, &shipped, &development),
             ..lockfile.package(locked)?
         })?;
     }
@@ -136,20 +136,18 @@ impl Lockfile {
         }
     }
 
-    fn reachable<'this>(&'this self, mut pending: Vec<Node<'this>>) -> Result<HashSet<usize>, String> {
-        let mut reached: HashSet<Node> = HashSet::new();
-        while let Some(node) = pending.pop() {
-            if reached.insert(node) {
-                let package = &self.packages[node.0];
-                let asked = match node.1 {
-                    None => Some(&package.dependencies),
-                    // One that asks for nothing is not in the lockfile.
-                    Some(extra) => package.optional_dependencies.get(extra),
-                };
-                pending.extend(self.nodes(asked.into_iter().flatten())?);
-            }
-        }
-        Ok(reached.into_iter().map(|(index, _)| index).collect())
+    /// The packages that are reached from some, with the extras that each is asked for with.
+    fn reachable<'this>(&'this self, from: Vec<Node<'this>>) -> Result<HashSet<usize>, String> {
+        let next = |(index, extra): Node<'this>| {
+            let package = &self.packages[index];
+            let asked = match extra {
+                None => Some(&package.dependencies),
+                // One that asks for nothing is not in the lockfile.
+                Some(extra) => package.optional_dependencies.get(extra),
+            };
+            self.nodes(asked.into_iter().flatten())
+        };
+        Ok(graph::reachable(from, next)?.into_iter().map(|(index, _)| index).collect())
     }
 
     fn package(&self, locked: &Locked) -> Result<Package, String> {
@@ -287,8 +285,7 @@ source = { directory = "vendored" }
 "#;
 
     fn read(text: &str) -> Result<Packages, String> {
-        let mut packages = Packages::default();
-        super::read(text, &mut packages).map(|()| packages)
+        Packages::read_by(super::read, text)
     }
 
     #[test]

@@ -2,6 +2,7 @@
 //! credentials, queries, which carry tokens, and the paths of a machine. Only an address of a known form is written; any
 //! other is an error that does not say it.
 
+use crate::pattern::pattern;
 use regex::Regex;
 use std::fmt;
 use std::sync::LazyLock;
@@ -31,10 +32,6 @@ static LIKE_AN_ADDRESS: LazyLock<Regex> = LazyLock::new(|| pattern(r":/|:[^@]*@|
 static NOT_ADDRESSES: LazyLock<Regex> =
     LazyLock::new(|| pattern(r"@sha(?:256|512):[0-9a-f]*|(?:npm|jsr|runtime|workspace|pkg):"));
 static COMMIT: LazyLock<Regex> = LazyLock::new(|| pattern(r"#([0-9a-f]{40}|[0-9a-f]{64})$"));
-
-fn pattern(expression: &str) -> Regex {
-    Regex::new(expression).expect("a fixed expression")
-}
 
 /// An address that can be written: what it shows has nothing private.
 #[derive(Clone, Debug)]

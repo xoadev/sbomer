@@ -119,8 +119,7 @@ mod tests {
 }"#;
 
     fn read(text: &str) -> Result<Packages, String> {
-        let mut packages = Packages::default();
-        super::read(text, &mut packages).map(|()| packages)
+        Packages::read_by(super::read, text)
     }
 
     #[test]
@@ -156,6 +155,13 @@ mod tests {
             purls[..2],
             ["pkg:generic/acme.branch@4567", "pkg:generic/exact@1.2.3?vcs_url=git%2Bfile:%2F%2F.%400123"]
         );
+    }
+
+    #[test]
+    fn a_repository_with_no_path_is_known_by_its_name() {
+        let packages = read(&LATER.replacen("https://git.example/acme/exact.git", "https://git.example", 1)).unwrap();
+        let purl = "pkg:generic/exact@1.2.3?vcs_url=git%2Bhttps:%2F%2Fgit.example%400123";
+        assert!(packages.iter().any(|package| package.purl == purl));
     }
 
     #[test]

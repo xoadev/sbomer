@@ -2,6 +2,7 @@
 
 use crate::address::Address;
 use crate::package::{Hash, Identity, Kind, Origin, Package, Packages, Scope};
+use crate::pattern::pattern;
 use regex::Regex;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -44,8 +45,7 @@ const NO_VERSION: &str = "0.0.0";
 
 const DEFAULT_REGISTRIES: [&str; 2] = ["https://pub.dev", "https://pub.dartlang.org"];
 
-static EXACT: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\d+\.\d+\.\d+(?:[-+.][\w.+-]+)?$").expect("a fixed expression"));
+static EXACT: LazyLock<Regex> = LazyLock::new(|| pattern(r"^\d+\.\d+\.\d+(?:[-+.][\w.+-]+)?$"));
 
 pub fn read(text: &str, named: &HashMap<String, String>, packages: &mut Packages) -> Result<(), String> {
     let lockfile: Lockfile = serde_saphyr::from_str(text).map_err(|error| error.without_snippet().to_string())?;
@@ -146,8 +146,7 @@ sdks:
 
     fn read(text: &str, named: &[(&str, &str)]) -> Result<Packages, String> {
         let named = named.iter().map(|(name, version)| ((*name).to_owned(), (*version).to_owned())).collect();
-        let mut packages = Packages::default();
-        super::read(text, &named, &mut packages).map(|()| packages)
+        Packages::read_by(|text, packages| super::read(text, &named, packages), text)
     }
 
     #[test]

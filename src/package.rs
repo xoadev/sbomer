@@ -4,7 +4,8 @@ use crate::address::{self, Address};
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use packageurl::PackageUrl;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::hash::Hash as Hashable;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -20,6 +21,15 @@ pub enum Scope {
     /// Only to develop, build or test.
     Excluded,
     Required,
+}
+
+impl Scope {
+    /// Of a package that the lockfile reaches from what the project ships, from what it only develops with, or from both.
+    /// One that is reached from nowhere is in doubt, and ships.
+    pub fn of<Node: Eq + Hashable>(package: &Node, shipped: &HashSet<Node>, development: &HashSet<Node>) -> Self {
+        let is_excluded = development.contains(package) && !shipped.contains(package);
+        if is_excluded { Scope::Excluded } else { Scope::Required }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -317,6 +327,15 @@ pub fn purl(kind: &str, path: &str, version: Option<&str>, qualifiers: &[(&str, 
 }
 
 #[cfg(test)]
+impl Packages {
+    /// What a lockfile's reader reads from a text.
+    pub fn read_by(reader: impl Fn(&str, &mut Packages) -> Result<(), String>, text: &str) -> Result<Packages, String> {
+        let mut packages = Packages::default();
+        reader(text, &mut packages).map(|()| packages)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -343,6 +362,24 @@ mod tests {
             let merged: Vec<_> = packages.iter().collect();
             assert_eq!((merged.len(), merged[0].scope, merged[0].direct), (1, Scope::Required, true));
             assert_eq!(Vec::from_iter(&merged[0].needs), ["b", "c"]);
+        }
+    }
+
+    #[test]
+    fn an_integrity_gives_every_hash_that_it_has() {
+        let hashes = Hash::from_integrity("sha384-AQI= sha512-Aw== sha1-BA==").unwrap();
+        let hashes: Vec<_> = hashes.iter().map(|hash| (hash.algorithm, hash.hex.as_str())).collect();
+        assert_eq!(hashes, [("SHA-1", "04"), ("SHA-384", "0102"), ("SHA-512", "03")]);
+        for wrong in ["md5-AQI=", "sha512-?", "sha512"] {
+            assert!(Hash::from_integrity(wrong).is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn a_package_whose_name_or_version_is_an_address_is_an_error() {
+        for (name, version) in [("a", "https://user:key9@h.example"), ("user:key9@h.example", "1.0.0")] {
+            let error = Identity::new("npm", name, Some(version), &Origin::Usual, &BTreeSet::new()).err().unwrap();
+            assert!(!error.contains("key9"), "{error}");
         }
     }
 
