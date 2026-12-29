@@ -176,7 +176,11 @@ mod tests {
                 "{run}"
             );
         }
-        for run in ["apk add --virtual=.deps gcc && make && apk del .deps", "apk add gcc; make; apk del --purge gcc"] {
+        for run in [
+            "apk add --virtual=.deps gcc && make && apk del .deps",
+            "apk add --virtual .deps gcc && make && apk del .deps",
+            "apk add gcc; make; apk del --purge gcc",
+        ] {
             assert!(installs(run).is_empty(), "{run}");
         }
         assert_eq!(installs("[\"apk\", \"add\", \"a\"]")[0].names, ["a"]);

@@ -136,6 +136,20 @@ fn the_versions_of_the_other_files_are_pointed_at_too() {
 }
 
 #[test]
+fn a_version_catalog_says_that_it_has_versions_out_of_its_table_only_when_it_does() {
+    for (library, is_said) in [
+        ("\"b:c:1.0.0\"", true),
+        ("{module = \"b:c\", version = \"1.0.0\"}", true),
+        ("{module = \"b:c\", version.ref = \"kotlin\"}", false),
+    ] {
+        let catalog = format!("[versions]\nkotlin = \"2.3.4\"\n[libraries]\na = {library}\n");
+        let output = sbomer("init", tracked(&[("gradle/libs.versions.toml", &catalog)]).path(), &[]);
+        let note = "- gradle/libs.versions.toml: the versions written outside `[versions]` are not declared\n";
+        assert_eq!(text(&output.stdout).contains(note), is_said, "{library}");
+    }
+}
+
+#[test]
 fn what_cannot_be_pointed_at_goes_in_whole_and_is_said() {
     let root = tracked(&[("compose.yaml", "services: {web: {build: .}}\n"), ("a b/.nvmrc", "\n")]);
     let output = sbomer("init", root.path(), &[]);
