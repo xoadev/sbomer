@@ -4,6 +4,7 @@ mod cargo;
 mod deno;
 mod pnpm;
 mod pub_dart;
+mod runners;
 mod swift;
 mod terraform;
 mod uv;
@@ -32,6 +33,7 @@ pub fn read(file: &str, text: &str, named: &HashMap<String, String>, packages: &
         "Cargo.lock" => cargo::read(text, packages),
         "deno.lock" => deno::read(text, packages),
         "pnpm-lock.yaml" => pnpm::read(text, packages),
+        "runners.lock" => runners::read(text, packages),
         "pubspec.lock" => pub_dart::read(text, named, packages),
         "uv.lock" => uv::read(text, packages),
         ".terraform.lock.hcl" => terraform::read(text, packages),
@@ -40,7 +42,7 @@ pub fn read(file: &str, text: &str, named: &HashMap<String, String>, packages: &
         VERIFICATION_METADATA => Ok(()),
         _ if is_alpine_list(file) => alpine::read(text, packages),
         _ => Err("sbomer cannot read this lockfile yet, only .terraform.lock.hcl, Cargo.lock, Package.resolved, \
-                  deno.lock, pnpm-lock.yaml, pubspec.lock, sdkDependencies.txt, uv.lock and lib/apk/db/installed"
+                  deno.lock, pnpm-lock.yaml, pubspec.lock, runners.lock, sdkDependencies.txt, uv.lock and lib/apk/db/installed"
             .to_owned()),
     };
     read.map_err(address::message)
