@@ -67,6 +67,7 @@ fn component(package: &Package) -> Value {
             Kind::Library => "library",
             Kind::Program => "application",
             Kind::Image => "container",
+            Kind::Other(name) => name,
         },
         "bom-ref": package.purl,
         "purl": package.purl,
