@@ -525,47 +525,107 @@ fn the_warning_of_an_apk_add_needs_a_list_with_all_that_it_names() {
     assert!(text(&output.stderr).contains("nothing in it says which distribution it is of"));
 }
 
-#[test]
-fn the_tools_of_the_runner_are_there_once_and_what_ships_wins() {
-    let tool = |name: &str, version: &str| {
-        let url = format!("https://user:s3cret@h.example/{name}-{version}.zip?token=s3cret#s3cret");
-        format!("[tools.{name}]\nversion = \"{version}\"\nurl = \"{url}\"\nsha256 = \"{ONES}\"\n")
-    };
-    let tools = [tool("jq", "1.2.3"), tool("node", "4.5.6"), tool("deno", "7.8.9")].concat();
-    let runners = format!("version = 1\narch = \"amd64\"\ncatalog = \"a\"\n{tools}");
-    let config = "components:\n  a:\n    - node: v.sh#NODE\n    - deno: v.sh#DENO\n";
-    let root =
-        repository(&[("sbomer.yaml", config), ("v.sh", "NODE=4.5.6\nDENO=7.8.8\n"), ("x/runners.lock", &runners)]);
-    let without = sbom(root.path(), "a");
-    let output = sbomer("sbom", root.path(), &["a", "--add", root.path().join("x/runners.lock").to_str().unwrap()]);
+/// The purl, scope, hashes and references of each component.
+fn summary(output: &Output) -> Vec<Value> {
     assert_eq!((text(&output.stderr), output.status.code()), ("", Some(0)));
-    assert!(!text(&output.stdout).contains("s3cret"));
-    let components = |output: &Output| -> Vec<Value> {
-        let document: Value = serde_json::from_slice(&output.stdout).unwrap();
-        let components = document["components"].as_array().unwrap().iter();
-        components
-            .map(|found| json!([found["purl"], found["scope"], found["hashes"], found["externalReferences"]]))
-            .collect()
-    };
+    let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let components = document["components"].as_array().unwrap().iter();
+    components
+        .map(|found| json!([found["purl"], found["scope"], found["hashes"], found["externalReferences"]]))
+        .collect()
+}
+
+#[test]
+fn what_built_a_component_is_there_once_and_what_ships_wins() {
     let hashes = json!([{"alg": "SHA-256", "content": ONES}]);
+    let tool = |name: &str, version: &str, purl: Option<&str>| {
+        let url = format!("https://user:s3cret@h.example/{name}-{version}.zip?token=s3cret#s3cret");
+        let reference = json!({"type": "distribution", "url": url, "hashes": hashes});
+        let mut tool = json!({"type": "application", "name": name, "version": version, "hashes": hashes});
+        tool["externalReferences"] = json!([reference]);
+        if let Some(purl) = purl {
+            tool["purl"] = json!(purl);
+        }
+        tool
+    };
+    let node = "pkg:generic/node@4.5.6?download_url=https://user:s3cret@h.example/node.zip";
+    let mut jq = tool("jq", "1.2.3", None);
+    jq["components"] = json!([tool("ships", "1.0.0", Some("pkg:npm/ships@1.0.0"))]);
+    let components = [jq, tool("node", "4.5.6", Some(node)), tool("deno", "7.8.9", None)];
+    let runner = json!({"bomFormat": "CycloneDX", "specVersion": "1.5", "components": components}).to_string();
+    let config = "components:\n  a:\n    - pnpm-lock.yaml\n    - node: v.sh#NODE\n    - deno: v.sh#DENO\n";
+    let versions = "NODE=4.5.6\nDENO=7.8.8\n";
+    let files = [("sbomer.yaml", config), ("v.sh", versions), ("pnpm-lock.yaml", PNPM_LOCK), ("x/a.json", &runner)];
+    let root = repository(&files);
+    let runner = root.path().join("x/a.json");
+    let runner = ["a", "--built-with", runner.to_str().unwrap()];
+    let output = sbomer("sbom", root.path(), &runner);
+    assert!(!text(&output.stdout).contains("s3cret"));
     let from = |file: &str| json!([{"type": "distribution", "url": format!("https://h.example/{file}.zip"), "hashes": hashes}]);
+    let deno = json!(["pkg:generic/deno@7.8.8", "required", null, null]);
+    let only_dev = json!(["pkg:npm/only-dev@2.0.0", "excluded", hashes, null]);
     assert_eq!(
-        components(&output),
+        summary(&output),
         [
-            json!(["pkg:generic/deno@7.8.8", "required", null, null]),
+            deno.clone(),
             json!(["pkg:generic/deno@7.8.9", "excluded", null, from("deno-7.8.9")]),
             json!(["pkg:generic/jq@1.2.3", "excluded", null, from("jq-1.2.3")]),
             json!(["pkg:generic/node@4.5.6", "required", null, from("node-4.5.6")]),
+            only_dev.clone(),
+            json!(["pkg:npm/ships@1.0.0", "required", hashes, from("ships-1.0.0")]),
         ]
     );
-    let named = json!(["pkg:generic/node@4.5.6", "required", null, null]);
-    assert_eq!(components(&without), [json!(["pkg:generic/deno@7.8.8", "required", null, null]), named]);
+    let node = json!(["pkg:generic/node@4.5.6", "required", null, null]);
+    let ships = json!(["pkg:npm/ships@1.0.0", "required", hashes, null]);
+    assert_eq!(summary(&sbom(root.path(), "a")), [deno, node, only_dev, ships]);
+}
 
-    let strange = runners.replacen("https://user:s3cret@", "https://user:s3/cret@", 1);
-    std::fs::write(root.path().join("x/runners.lock"), strange).unwrap();
-    let output = sbomer("sbom", root.path(), &["a", "--add", root.path().join("x/runners.lock").to_str().unwrap()]);
-    assert_fails(&output, 1, "x/runners.lock: the tool `jq`: it has an address of a form");
-    assert!(!text(&output.stderr).contains("s3/cret"));
+#[test]
+fn an_sbom_of_sbomer_can_be_what_built_another_one() {
+    let deno = format!(
+        r#"{{"version": "5", "npm": {{"ball@1.0.0": {{"tarball": "https://h.example/b.tgz?token=1"}}}}, "remote": {{
+  "https://h.example/std@1.0.0/a.ts": "{ONES}", "https://h.example/loose.ts?x=1": "{ONES}"}}}}"#
+    );
+    let cargo = "version = 4\n\n[[package]]\nname = \"own\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"forked\"\n\
+                 version = \"1.0.0\"\nsource = \"git+ssh://git@h.example/forked#0123abc\"\n";
+    let dockerfile = format!("FROM localhost:5000/tool:1.0.0@sha256:{ONES}\nCOPY --from=a/b:2.0.0 / /\n");
+    let config = "components:\n  tools:\n    - deno.lock\n    - Cargo.lock\n    - pnpm-lock.yaml\n    - tool: Dockerfile#tool\n    \
+                  - jq: v.sh#JQ\n  a:\n    - jq: v.sh#JQ\n";
+    let files = [
+        ("sbomer.yaml", config),
+        ("deno.lock", &deno),
+        ("Cargo.lock", cargo),
+        ("pnpm-lock.yaml", PNPM_LOCK),
+        ("Dockerfile", &dockerfile),
+        ("v.sh", "JQ=1.2.3\n"),
+    ];
+    let root = repository(&files);
+    let tools = sbom(root.path(), "tools");
+    let file = root.path().join("tools.cdx.json");
+    std::fs::write(&file, &tools.stdout).unwrap();
+    let built = |component: &str| sbomer("sbom", root.path(), &[component, "--built-with", file.to_str().unwrap()]);
+
+    let purls = |components: &[Value]| components.iter().map(|found| found[0].clone()).collect::<Vec<_>>();
+    let (tools, both) = (summary(&tools), summary(&built("tools")));
+    assert_eq!(purls(&tools), purls(&both));
+    let scopes = |components: &[Value]| components.iter().map(|found| found[1].clone()).collect::<Vec<_>>();
+    assert_eq!(scopes(&tools), scopes(&both));
+
+    let of_another = summary(&built("a"));
+    assert_eq!(of_another.len(), tools.len());
+    let required: Vec<_> = of_another.iter().filter(|found| found[1] == "required").map(|found| &found[0]).collect();
+    assert_eq!(required, ["pkg:generic/jq@1.2.3"]);
+}
+
+#[test]
+fn a_file_that_is_not_an_sbom_fails_and_is_named() {
+    let root = repository(&[("sbomer.yaml", "components:\n  a: []\n"), ("x.json", "{}")]);
+    for (file, reason) in
+        [("x.json", "x.json: it is not an SBOM in CycloneDX JSON"), ("y.json", "y.json: No such file")]
+    {
+        let path = root.path().join(file);
+        assert_fails(&sbomer("sbom", root.path(), &["a", "--built-with", path.to_str().unwrap()]), 1, reason);
+    }
 }
 
 #[test]

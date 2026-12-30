@@ -21,9 +21,9 @@ static URL: LazyLock<Regex> = LazyLock::new(|| {
     ))
 });
 static GIT_OVER_SSH: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?i)^git@[a-z0-9._-]+:([^?#\s:@\\]+)$"));
-/// Also a registry's host, with its port. An `@` only starts a part, as npm's scopes do.
+/// Also a registry's host, with its port, and an image there. An `@` only starts a part, as npm's scopes do.
 static RELATIVE_PATH: LazyLock<Regex> =
-    LazyLock::new(|| pattern(r"^(?:file:)?(?:@?[^/?#:@\\]+(?:/|$))+$|^[A-Za-z0-9._-]+:\d+$"));
+    LazyLock::new(|| pattern(r"^(?:file:)?(?:@?[^/?#:@\\]+(?:/|$))+$|^[A-Za-z0-9._-]+:\d+(?:/[^?#:@\\]*)?$"));
 static ABSOLUTE_PATH: LazyLock<Regex> =
     LazyLock::new(|| pattern(r"(?i)^(?:(?:[a-z]+\+)?file:)?(?:[/\\~]|[a-z]:[/\\])"));
 
@@ -93,6 +93,30 @@ pub fn version(written: &str) -> Result<String, String> {
     }
     let commit = COMMIT.find(written).map(|commit| commit.as_str()).unwrap_or_default();
     Ok(format!("{}{commit}", Address::new(written)?))
+}
+
+/// The value of a purl's qualifier as it can be written. One that is an address, by its key or by its form, is cleaned.
+pub fn qualifier(key: &str, value: &str) -> Result<String, String> {
+    match key {
+        "vcs_url" => git(value),
+        _ if key.ends_with("_url") || is_like_one(value) || ABSOLUTE_PATH.is_match(value) => {
+            Ok(Address::new(value)?.to_string())
+        }
+        _ => Ok(value.to_owned()),
+    }
+}
+
+/// `git+<address>@<commit>#<directory>`, as the purl of a package from git has it.
+fn git(written: &str) -> Result<String, String> {
+    let (prefix, rest) = written.strip_prefix("git+").map_or(("", written), |rest| ("git+", rest));
+    let (place, directory) = rest.split_once('#').map_or((rest, None), |(place, directory)| (place, Some(directory)));
+    let has_commit = |start: &str| start == LOCAL || GIT_OVER_SSH.is_match(start);
+    let shown = match place.rsplit_once('@') {
+        Some((start, commit)) if has_commit(start) && !commit.contains(['/', ':', '?']) => place.to_owned(),
+        _ => Address::new(place)?.to_string(),
+    };
+    let directory = directory.filter(|directory| RELATIVE_PATH.is_match(directory));
+    Ok(format!("{prefix}{shown}{}", directory.map(|directory| format!("#{directory}")).unwrap_or_default()))
 }
 
 /// The key of a package in a message. An address in it is not said, only the name before it.
@@ -166,6 +190,7 @@ mod tests {
             ("../@a/b c", "../@a/b c"),
             ("registry.example", "registry.example"),
             ("registry.example:8443", "registry.example:8443"),
+            ("localhost:5000/a/b", "localhost:5000/a/b"),
         ] {
             let address = Address::new(written).unwrap();
             assert_eq!(address.as_str(), shown);
@@ -188,6 +213,7 @@ mod tests {
             "cret@a.example/m.ts",
             "cret@a.example:m.ts",
             "https://proxy.example/https://user:cret@a.example/m.ts",
+            "user:12/cret@a.example",
             "",
         ] {
             assert_eq!(Address::new(written).unwrap_err(), UNKNOWN, "{written}");
@@ -204,6 +230,30 @@ mod tests {
         assert_eq!(super::version(&written).unwrap(), format!("git+https://a.example/b#{commit}"));
         assert_eq!(super::version("https://a.example/b?token=secret#secret").unwrap(), "https://a.example/b");
         assert!(super::version("https://user:s3/cret@a.example").is_err());
+    }
+
+    #[test]
+    fn a_qualifier_has_nothing_private_and_what_sbomer_writes_stays() {
+        for (key, written, shown) in [
+            ("arch", "x86_64", "x86_64"),
+            ("checksum", "sha256:ab", "sha256:ab"),
+            ("repository_url", "docker.io/library/node", "docker.io/library/node"),
+            ("repository_url", "https://user:key9@a.example/b?c=key9", "https://a.example/b"),
+            ("download_url", "file://.", "file://."),
+            ("download_url", "file:../a", "file:../a"),
+            ("other", "https://user:key9@a.example", "https://a.example"),
+            ("file_name", "/home/key9/a", LOCAL),
+            ("vcs_url", "git+https://a.example/b@0123#c/d", "git+https://a.example/b@0123#c/d"),
+            ("vcs_url", "git+https://user:key9@a.example/b?c=key9@0123#d=key9:", "git+https://a.example/b"),
+            ("vcs_url", "git+https://key9@a.example", "git+https://a.example"),
+            ("vcs_url", "git+git@a.example:b/c@0123", "git+git@a.example:b/c@0123"),
+            ("vcs_url", "git+file://.@0123", "git+file://.@0123"),
+        ] {
+            assert_eq!(qualifier(key, written).as_deref(), Ok(shown));
+        }
+        for written in ["git+https://user:12/key9@a.example", "git+user:key9@a.example:b@0123"] {
+            assert!(!qualifier("vcs_url", written).unwrap_err().contains("key9"), "{written}");
+        }
     }
 
     #[test]

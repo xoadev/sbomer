@@ -13,6 +13,8 @@ pub enum Kind {
     /// A runtime or a tool, by its name.
     Program,
     Image,
+    /// Another of CycloneDX's types, by its name there.
+    Other(&'static str),
 }
 
 /// In order: a package that is in both is `Required`.
@@ -116,6 +118,12 @@ impl Package {
             relations: Relations::Unknown,
         }
     }
+
+    fn add_downloads(&mut self, downloads: BTreeMap<String, BTreeSet<Hash>>) {
+        for (address, hashes) in downloads {
+            self.downloads.entry(address).or_default().extend(hashes);
+        }
+    }
 }
 
 /// The packages of a component, one per purl, in order.
@@ -144,9 +152,7 @@ impl Packages {
         known.direct |= package.direct;
         known.scope = known.scope.max(package.scope);
         known.hashes.extend(package.hashes);
-        for (address, hashes) in package.downloads {
-            known.downloads.entry(address).or_default().extend(hashes);
-        }
+        known.add_downloads(package.downloads);
         known.patches.extend(package.patches);
         known.needs.extend(package.needs);
         known.license = known.license.take().or(package.license);
@@ -165,6 +171,20 @@ impl Packages {
 
     pub fn is_empty(&self) -> bool {
         self.by_purl.is_empty()
+    }
+
+    /// Adds what built the component. What ships at the same version is the same package, which only gets the addresses
+    /// that the builder downloaded it from.
+    pub fn add_builder(&mut self, mut package: Package) {
+        if !self.by_purl.contains_key(&package.purl) {
+            package.purl = without_download(&package.purl);
+        }
+        match self.by_purl.get_mut(&package.purl) {
+            Some(known) => known.add_downloads(package.downloads),
+            None => {
+                self.by_purl.insert(package.purl.clone(), package);
+            }
+        }
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &Package> {
@@ -330,6 +350,32 @@ pub fn purl(kind: &str, path: &str, version: Option<&str>, qualifiers: &[(&str, 
         Ok(purl.to_string())
     };
     build().map_err(|error: packageurl::Error| format!("`{path}` has no package URL: {error}"))
+}
+
+/// A purl from someone else as sbomer writes it, with its addresses as they can be written.
+pub fn without_secrets(written: &str) -> Result<String, String> {
+    let purl: PackageUrl = written.parse().map_err(|_| "its `purl` is not one".to_owned())?;
+    let parts = [purl.namespace(), Some(purl.name()), purl.version(), purl.subpath()];
+    if parts.into_iter().flatten().any(address::is_like_one) {
+        return Err("its `purl` has an address in its name, which is not written here".to_owned());
+    }
+    let mut shown = purl.clone();
+    for (key, value) in purl.qualifiers() {
+        shown.add_qualifier(key.clone(), address::qualifier(key, value)?).map_err(|_| "its `purl` is not one")?;
+    }
+    Ok(shown.to_string())
+}
+
+/// Without where a `generic` package comes from, which is all that can make it another one of the same name and version.
+fn without_download(written: &str) -> String {
+    let purl = written.parse::<PackageUrl>().ok().filter(|purl| purl.ty() == "generic" && purl.version().is_some());
+    let Some(purl) = purl else { return written.to_owned() };
+    let mut plain = purl.clone();
+    plain.clear_qualifiers();
+    for (key, value) in purl.qualifiers().iter().filter(|(key, _)| !["download_url", "checksum"].contains(&&***key)) {
+        plain.add_qualifier(key.clone(), value.clone()).expect("it was in a valid purl");
+    }
+    plain.to_string()
 }
 
 #[cfg(test)]
