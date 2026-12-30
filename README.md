@@ -232,6 +232,10 @@ one too. It has its type, its name, with its group before it, its version, its `
 component also has, at the same version, is there once, as the component has it and with those
 references.
 
+A name that is an absolute path of the machine is written as its last part, `jq` for `/usr/bin/jq`.
+A path like that in the group, the version or the `purl` is an error, as an address of an unknown
+form is.
+
 Nothing else of the file is taken: what it is an SBOM of, the hashes, licenses, scopes and relations
 of its components, its services and its vulnerabilities. A file that is not CycloneDX, or a
 component with no name, is an error. `list`, `check` and `init` do not look at it.

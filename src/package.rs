@@ -355,9 +355,13 @@ pub fn purl(kind: &str, path: &str, version: Option<&str>, qualifiers: &[(&str, 
 /// A purl from someone else as sbomer writes it, with its addresses as they can be written.
 pub fn without_secrets(written: &str) -> Result<String, String> {
     let purl: PackageUrl = written.parse().map_err(|_| "its `purl` is not one".to_owned())?;
-    let parts = [purl.namespace(), Some(purl.name()), purl.version(), purl.subpath()];
-    if parts.into_iter().flatten().any(address::is_like_one) {
-        return Err("its `purl` has an address in its name, which is not written here".to_owned());
+    let path = purl.namespace().map_or(purl.name().to_owned(), |namespace| format!("{namespace}/{}", purl.name()));
+    // Reading a purl drops the slashes that say that a path is absolute: `pkg:generic//home/…`.
+    let after_type = written.trim_start_matches("pkg:").trim_start_matches('/').split_once('/').map(|(_, rest)| rest);
+    let has_path = after_type.is_some_and(|rest| rest.starts_with('/'));
+    let parts = [Some(path.as_str()), Some(purl.name()), purl.version(), purl.subpath()];
+    if has_path || parts.into_iter().flatten().any(address::is_private) {
+        return Err("its `purl` has an address or a path in it, which is not written here".to_owned());
     }
     let mut shown = purl.clone();
     for (key, value) in purl.qualifiers() {

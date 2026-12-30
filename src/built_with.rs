@@ -93,12 +93,21 @@ fn text<'value>(object: &'value Map<String, Value>, name: &str) -> Result<Option
 
 fn read_component(component: &Value) -> Result<Package, String> {
     let object = component.as_object().ok_or("it is not a component")?;
-    let name = text(object, "name")?.ok_or("it has no `name`")?;
-    let name = text(object, "group")?.map_or(name.to_owned(), |group| format!("{group}/{name}"));
-    if address::is_like_one(&name) {
-        return Err("its name is an address, which is not written here".to_owned());
+    let name = text(object, "name")?.and_then(address::name).ok_or("it has no `name`")?;
+    let group = text(object, "group")?;
+    let version = text(object, "version")?;
+    for (field, is_wrong) in [
+        ("name", address::is_private(name)),
+        ("group", group.is_some_and(address::is_private)),
+        // An address there is written without its secrets.
+        ("version", version.is_some_and(address::is_machine_path)),
+    ] {
+        if is_wrong {
+            return Err(format!("its `{field}` is an address or a path, which is not written here"));
+        }
     }
-    let version = text(object, "version")?.map(address::version).transpose()?;
+    let name = group.map_or(name.to_owned(), |group| format!("{group}/{name}"));
+    let version = version.map(address::version).transpose()?;
     let purl = match text(object, "purl")? {
         Some(purl) => package::without_secrets(purl)?,
         None => package::purl("generic", &name, version.as_deref(), &[])?,

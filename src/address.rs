@@ -27,6 +27,10 @@ static RELATIVE_PATH: LazyLock<Regex> =
 static ABSOLUTE_PATH: LazyLock<Regex> =
     LazyLock::new(|| pattern(r"(?i)^(?:(?:[a-z]+\+)?file:)?(?:[/\\~]|[a-z]:[/\\])"));
 
+/// A path of a machine where it could be a name or a version: `~1.2` is one.
+static MACHINE_PATH: LazyLock<Regex> =
+    LazyLock::new(|| pattern(r"(?i)^(?:(?:[a-z]+\+)?file:)?(?:[/\\]|~[^/\\]*[/\\]|[a-z]:[/\\])"));
+
 /// What has an `@` or a `:/` where only an address does, once `NOT_ADDRESSES` are out.
 static LIKE_AN_ADDRESS: LazyLock<Regex> = LazyLock::new(|| pattern(r":/|:[^@]*@|@[^@]*:"));
 static NOT_ADDRESSES: LazyLock<Regex> =
@@ -83,6 +87,21 @@ impl fmt::Display for Address {
 
 pub fn is_like_one(text: &str) -> bool {
     LIKE_AN_ADDRESS.is_match(&NOT_ADDRESSES.replace_all(text, ""))
+}
+
+pub fn is_machine_path(text: &str) -> bool {
+    MACHINE_PATH.is_match(text)
+}
+
+/// Whether a text that should have neither is an address or a path of a machine.
+pub fn is_private(text: &str) -> bool {
+    is_like_one(text) || is_machine_path(text)
+}
+
+/// A name as it can be written: the last part of it, when it is a path of a machine. There may be none.
+pub fn name(written: &str) -> Option<&str> {
+    let Some(start) = MACHINE_PATH.find(written) else { return Some(written) };
+    written[start.end()..].rsplit(['/', '\\']).find(|part| !part.is_empty())
 }
 
 /// A version as it can be written, since a manifest can have an address in its place. It keeps the commit, which is then
@@ -230,6 +249,28 @@ mod tests {
         assert_eq!(super::version(&written).unwrap(), format!("git+https://a.example/b#{commit}"));
         assert_eq!(super::version("https://a.example/b?token=secret#secret").unwrap(), "https://a.example/b");
         assert!(super::version("https://user:s3/cret@a.example").is_err());
+    }
+
+    #[test]
+    fn a_path_of_a_machine_is_known_and_its_last_part_is_its_name() {
+        for (path, last) in [
+            ("/usr/local/bin/jq", Some("jq")),
+            ("/usr/local/bin/", Some("bin")),
+            ("~/jq", Some("jq")),
+            ("~someone/bin/jq", Some("jq")),
+            ("C:\\Users\\someone\\jq.exe", Some("jq.exe")),
+            ("c:/jq.exe", Some("jq.exe")),
+            ("\\\\server\\share\\jq", Some("jq")),
+            ("file:///home/someone/jq", Some("jq")),
+            ("/", None),
+            ("~/", None),
+            ("C:\\", None),
+        ] {
+            assert_eq!((is_private(path), name(path)), (true, last), "{path}");
+        }
+        for text in ["jq", "@a/b", "a/b", "~1.2", "1.2.3", "a:b", "org.a:b", "sha256:ab", "c:d"] {
+            assert_eq!((is_private(text), name(text)), (false, Some(text)));
+        }
     }
 
     #[test]

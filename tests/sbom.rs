@@ -581,6 +581,45 @@ fn what_built_a_component_is_there_once_and_what_ships_wins() {
 }
 
 #[test]
+fn no_path_of_the_machine_that_builds_is_written() {
+    let root = repository(&[("sbomer.yaml", "components:\n  a: []\n")]);
+    let built_with = |component: Value| {
+        let file = root.path().join("x.json");
+        let document =
+            json!({"bomFormat": "CycloneDX", "specVersion": "1.6", "components": [{"name": "b"}, component]});
+        std::fs::write(&file, document.to_string()).unwrap();
+        sbomer("sbom", root.path(), &["a", "--built-with", file.to_str().unwrap()])
+    };
+    for path in ["/home/s3cret/bin/jq", "~/s3cret/jq", "C:\\Users\\s3cret\\jq", "file:///home/s3cret/jq"] {
+        let output = built_with(json!({"name": path, "version": "1.2.3"}));
+        let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let found = &document["components"][1];
+        let purl = json!("pkg:generic/jq@1.2.3");
+        assert_eq!([&found["name"], &found["purl"], &found["bom-ref"]], [&json!("jq"), &purl, &purl], "{path}");
+        assert!(!text(&output.stdout).contains("s3cret"), "{path}");
+
+        let encoded = path.replace('/', "%2F").replace('\\', "%5C");
+        for component in [
+            json!({"name": "jq", "group": path}),
+            json!({"name": "jq", "version": path}),
+            json!({"name": "jq", "purl": format!("pkg:generic/{path}@1.2.3")}),
+            json!({"name": "jq", "purl": format!("pkg:generic/{encoded}@1.2.3")}),
+            json!({"name": "jq", "purl": format!("pkg:generic/{encoded}/jq@1.2.3")}),
+            json!({"name": "jq", "purl": format!("pkg:generic/jq@{encoded}")}),
+        ] {
+            let output = built_with(component.clone());
+            assert_fails(&output, 1, "x.json: /components/1: its `");
+            assert!(!text(&output.stderr).contains("s3cret"), "{component}");
+        }
+        let qualified =
+            built_with(json!({"name": "jq", "purl": format!("pkg:deb/debian/jq@1.2.3?file_name={encoded}")}));
+        assert_eq!(qualified.status.code(), Some(0));
+        assert!(!text(&qualified.stdout).contains("s3cret"), "{path}");
+    }
+    assert_fails(&built_with(json!({"name": "/"})), 1, "x.json: /components/1: it has no `name`");
+}
+
+#[test]
 fn an_sbom_of_sbomer_can_be_what_built_another_one() {
     let deno = format!(
         r#"{{"version": "5", "npm": {{"ball@1.0.0": {{"tarball": "https://h.example/b.tgz?token=1"}}}}, "remote": {{
