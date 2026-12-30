@@ -553,9 +553,9 @@ fn the_tools_of_the_runner_are_there_once_and_what_ships_wins() {
         components(&output),
         [
             json!(["pkg:generic/deno@7.8.8", "required", null, null]),
-            json!(["pkg:generic/deno@7.8.9", "excluded", hashes, from("deno-7.8.9")]),
-            json!(["pkg:generic/jq@1.2.3", "excluded", hashes, from("jq-1.2.3")]),
-            json!(["pkg:generic/node@4.5.6", "required", hashes, from("node-4.5.6")]),
+            json!(["pkg:generic/deno@7.8.9", "excluded", null, from("deno-7.8.9")]),
+            json!(["pkg:generic/jq@1.2.3", "excluded", null, from("jq-1.2.3")]),
+            json!(["pkg:generic/node@4.5.6", "required", null, from("node-4.5.6")]),
         ]
     );
     let named = json!(["pkg:generic/node@4.5.6", "required", null, null]);

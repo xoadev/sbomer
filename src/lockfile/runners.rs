@@ -21,9 +21,8 @@ pub fn read(text: &str, packages: &mut Packages) -> Result<(), String> {
         Some(other) => return Err(format!("sbomer reads version 1 of runners.lock, not {other}")),
         None => return Err("it has no `version` of its format".to_owned()),
     }
-    // A value only describes the file, but a table could have tools.
+    // A value or a list of them only describes the file, but a table could have tools.
     let is_known = |name: &str| name == "tools" || OTHER_RUNNERS.contains(&name);
-    let has_tables = |value: &Value| value.is_table() || value.is_array();
     if let Some((name, _)) = file.iter().find(|(name, value)| has_tables(value) && !is_known(name)) {
         return Err(format!("sbomer does not know the key `{name}`"));
     }
@@ -45,6 +44,10 @@ fn tools(file: &Table) -> Result<&Table, String> {
     table.ok_or_else(|| format!("it has no tools of its `runner`, {runner}"))
 }
 
+fn has_tables(value: &Value) -> bool {
+    value.is_table() || value.as_array().is_some_and(|values| values.iter().any(has_tables))
+}
+
 fn read_tool(name: &str, tool: &Table) -> Result<Package, String> {
     // Any other field is accepted: the format can gain some without another version.
     if tool.contains_key("missing") {
@@ -58,14 +61,14 @@ fn read_tool(name: &str, tool: &Table) -> Result<Package, String> {
     if !SHA256.is_match(sha256) {
         return Err("its `sha256` is not one".to_owned());
     }
-    // The address is not in the purl, so that it is the same package that a component declares by its name.
+    // The address is not in the purl, so that it is the same package that a component declares by its name. What ships of
+    // that one can come from elsewhere, so the hash is only of what this address gives.
     let identity = Identity::known(package::purl("generic", name, Some(version), &[])?);
     let hashes = BTreeSet::from([Hash::sha256(sha256)]);
     Ok(Package {
         direct: true,
         scope: Scope::Excluded,
-        downloads: BTreeMap::from([(address.to_string(), hashes.clone())]),
-        hashes,
+        downloads: BTreeMap::from([(address.to_string(), hashes)]),
         ..Package::new(identity, Kind::Program, name, Some(version))
     })
 }
@@ -100,8 +103,8 @@ mod tests {
         assert_eq!(
             read,
             [
-                ("pkg:generic/jq@1.8.2", Scope::Excluded, 1, "https://h.example/1.8.2.zip"),
-                ("pkg:generic/node@2.0.1", Scope::Excluded, 1, "https://h.example/2.0.1.zip"),
+                ("pkg:generic/jq@1.8.2", Scope::Excluded, 0, "https://h.example/1.8.2.zip"),
+                ("pkg:generic/node@2.0.1", Scope::Excluded, 0, "https://h.example/2.0.1.zip"),
             ]
         );
     }
@@ -109,7 +112,7 @@ mod tests {
     #[test]
     fn a_field_that_is_not_known_is_accepted_and_an_address_stays_as_it_is_encoded() {
         let jq = tool("tools.jq", "1.8.2").replace("1.8.2.zip", "1.8.2%2B20260102.zip") + "size = 1\nextra = {a = 1}\n";
-        let packages = read(&file("made = 2026-01-02\n", &jq)).unwrap();
+        let packages = read(&file("made = 2026-01-02\ntags = [\"a\", [1]]\n", &jq)).unwrap();
         let addresses: Vec<_> = packages.iter().flat_map(|tool| tool.downloads.keys()).collect();
         assert_eq!(addresses, ["https://h.example/1.8.2%2B20260102.zip"]);
     }
@@ -142,6 +145,8 @@ mod tests {
             (jq.clone(), "it has no `version` of its format"),
             (file("", ""), "it has no `tools`"),
             (file("runner = \"profiles.app\"", &jq), "it has no tools of its `runner`, \"profiles.app\""),
+            (file("", &(jq.clone() + &tool("[others]", "1.8.3"))), "sbomer does not know the key `others`"),
+            (file("others = [\"a\", [{tools = 1}]]", &jq), "sbomer does not know the key `others`"),
             (file("", &(jq.clone() + &tool("others.jq", "1.8.3"))), "sbomer does not know the key `others`"),
             (file("", &jq.replace("version = \"1.8.2\"\n", "")), "the tool `jq`: it has no `version`"),
             (file("", &jq.replace("url = ", "address = ")), "the tool `jq`: it has no `url`"),

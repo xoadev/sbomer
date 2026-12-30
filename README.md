@@ -120,18 +120,18 @@ What `check` reports, always with its file:
 - **Every package of the lockfiles**, with what each lockfile says of it. Any other lockfile makes
   the command fail: nothing is left out in silence.
 
-  | Lockfile                            | Hashes         | Relations      | Tells development apart         |
-  | ----------------------------------- | -------------- | -------------- | ------------------------------- |
-  | `pnpm-lock.yaml`, version 9         | Yes            | Yes            | Yes                             |
-  | `Cargo.lock`                        | Yes            | Yes            | No                              |
-  | `deno.lock`, versions 4 and 5       | Not of modules | Not of modules | No                              |
-  | `pubspec.lock`                      | Yes            | No             | Only what is asked for directly |
-  | `.terraform.lock.hcl`               | No             | No             | No                              |
-  | `Package.resolved`, versions 1 to 3 | No             | No             | No                              |
-  | `sdkDependencies.txt`               | Yes            | Yes            | It has none                     |
-  | `uv.lock`, version 1                | No             | Yes            | Yes                             |
-  | `lib/apk/db/installed`, of Alpine   | No             | Yes            | No                              |
-  | `runners.lock`, version 1           | Yes            | No             | It is all of the build          |
+  | Lockfile                            | Hashes          | Relations      | Tells development apart         |
+  | ----------------------------------- | --------------- | -------------- | ------------------------------- |
+  | `pnpm-lock.yaml`, version 9         | Yes             | Yes            | Yes                             |
+  | `Cargo.lock`                        | Yes             | Yes            | No                              |
+  | `deno.lock`, versions 4 and 5       | Not of modules  | Not of modules | No                              |
+  | `pubspec.lock`                      | Yes             | No             | Only what is asked for directly |
+  | `.terraform.lock.hcl`               | No              | No             | No                              |
+  | `Package.resolved`, versions 1 to 3 | No              | No             | No                              |
+  | `sdkDependencies.txt`               | Yes             | Yes            | It has none                     |
+  | `uv.lock`, version 1                | No              | Yes            | Yes                             |
+  | `lib/apk/db/installed`, of Alpine   | No              | Yes            | No                              |
+  | `runners.lock`, version 1           | Of the download | No             | It is all of the build          |
 
   A module that Deno imports by its URL is one package per version, not one per file. The hashes of
   a Terraform or OpenTofu provider are of the archives of every platform, and are not in the SBOM.
@@ -235,11 +235,12 @@ sha256 = "…"
 Make the SBOM in the same job that builds, since the file is of its runner. When it has the tools of
 several, in `profiles`, `labels` or `classes`, only those of the one that `runner` names are read.
 
-Each tool is `excluded`, since it is not in what it builds, with the hash and the address of what
-the runner downloaded. One that the component also names, at the same version, is there once, and is
-`required` if the component's is. A tool with no version, or that the runner says is `missing`, is
-an error, and so is a table that sbomer does not know. `list`, `check` and `init` do not look at
-this file.
+Each tool is `excluded`, since it is not in what it builds. The address that the runner downloaded
+it from is a `distribution` reference, with the hash of what it gives: that hash is not the
+package's, as what ships of the same tool can come from elsewhere. One that the component also
+names, at the same version, is there once, and is `required` if the component's is. A tool with no
+version, or that the runner says is `missing`, is an error, and so is a table that sbomer does not
+know. `list`, `check` and `init` do not look at this file.
 
 ### Options
 
