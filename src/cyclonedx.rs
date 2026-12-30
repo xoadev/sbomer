@@ -1,10 +1,10 @@
 //! Packages as a CycloneDX 1.6 document.
 
 use crate::VERSION;
-use crate::package::{Kind, Package, Packages, Relations, Scope};
+use crate::package::{Hash, Kind, Package, Packages, Relations, Scope};
 use jsonschema::Registry;
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::LazyLock;
 use time::OffsetDateTime;
 use time::macros::format_description;
@@ -80,8 +80,14 @@ fn component(package: &Package) -> Value {
         component["version"] = json!(version);
     }
     if !package.hashes.is_empty() {
-        let hashes = package.hashes.iter().map(|hash| json!({ "alg": hash.algorithm, "content": hash.hex }));
-        component["hashes"] = hashes.collect();
+        component["hashes"] = hashes(&package.hashes);
+    }
+    if !package.downloads.is_empty() {
+        let downloads = package.downloads.iter();
+        let downloads = downloads.map(
+            |(address, downloaded)| json!({ "type": "distribution", "url": address, "hashes": hashes(downloaded) }),
+        );
+        component["externalReferences"] = downloads.collect();
     }
     if let Some(license) = &package.license {
         component["licenses"] = licenses(license);
@@ -100,6 +106,10 @@ fn component(package: &Package) -> Value {
         });
     }
     component
+}
+
+fn hashes(hashes: &BTreeSet<Hash>) -> Value {
+    hashes.iter().map(|hash| json!({ "alg": hash.algorithm, "content": hash.hex })).collect()
 }
 
 /// As an expression of SPDX's when it is one, and with its text as a name otherwise.

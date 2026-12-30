@@ -83,6 +83,8 @@ pub struct Package {
     pub version: Option<String>,
     /// Of the package as it is published, even when it is patched.
     pub hashes: BTreeSet<Hash>,
+    /// The addresses it is downloaded from, when they are not in its purl, with the hashes of what each gives.
+    pub downloads: BTreeMap<String, BTreeSet<Hash>>,
     /// What says which patches the repository applies to it.
     pub patches: BTreeSet<String>,
     /// The component asks for it itself, not only through another package.
@@ -105,6 +107,7 @@ impl Package {
             name: name.to_owned(),
             version: version.map(str::to_owned),
             hashes: BTreeSet::new(),
+            downloads: BTreeMap::new(),
             patches: BTreeSet::new(),
             direct: false,
             scope: Scope::Required,
@@ -141,6 +144,9 @@ impl Packages {
         known.direct |= package.direct;
         known.scope = known.scope.max(package.scope);
         known.hashes.extend(package.hashes);
+        for (address, hashes) in package.downloads {
+            known.downloads.entry(address).or_default().extend(hashes);
+        }
         known.patches.extend(package.patches);
         known.needs.extend(package.needs);
         known.license = known.license.take().or(package.license);
@@ -348,6 +354,7 @@ mod tests {
             name: "a".to_owned(),
             version: None,
             hashes: BTreeSet::new(),
+            downloads: BTreeMap::new(),
             patches: BTreeSet::new(),
             direct,
             scope,

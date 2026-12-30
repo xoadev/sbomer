@@ -526,6 +526,49 @@ fn the_warning_of_an_apk_add_needs_a_list_with_all_that_it_names() {
 }
 
 #[test]
+fn the_tools_of_the_runner_are_there_once_and_what_ships_wins() {
+    let tool = |name: &str, version: &str| {
+        let url = format!("https://user:s3cret@h.example/{name}-{version}.zip?token=s3cret#s3cret");
+        format!("[tools.{name}]\nversion = \"{version}\"\nurl = \"{url}\"\nsha256 = \"{ONES}\"\n")
+    };
+    let tools = [tool("jq", "1.2.3"), tool("node", "4.5.6"), tool("deno", "7.8.9")].concat();
+    let runners = format!("version = 1\narch = \"amd64\"\ncatalog = \"a\"\n{tools}");
+    let config = "components:\n  a:\n    - node: v.sh#NODE\n    - deno: v.sh#DENO\n";
+    let root =
+        repository(&[("sbomer.yaml", config), ("v.sh", "NODE=4.5.6\nDENO=7.8.8\n"), ("x/runners.lock", &runners)]);
+    let without = sbom(root.path(), "a");
+    let output = sbomer("sbom", root.path(), &["a", "--add", root.path().join("x/runners.lock").to_str().unwrap()]);
+    assert_eq!((text(&output.stderr), output.status.code()), ("", Some(0)));
+    assert!(!text(&output.stdout).contains("s3cret"));
+    let components = |output: &Output| -> Vec<Value> {
+        let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let components = document["components"].as_array().unwrap().iter();
+        components
+            .map(|found| json!([found["purl"], found["scope"], found["hashes"], found["externalReferences"]]))
+            .collect()
+    };
+    let hashes = json!([{"alg": "SHA-256", "content": ONES}]);
+    let from = |file: &str| json!([{"type": "distribution", "url": format!("https://h.example/{file}.zip"), "hashes": hashes}]);
+    assert_eq!(
+        components(&output),
+        [
+            json!(["pkg:generic/deno@7.8.8", "required", null, null]),
+            json!(["pkg:generic/deno@7.8.9", "excluded", hashes, from("deno-7.8.9")]),
+            json!(["pkg:generic/jq@1.2.3", "excluded", hashes, from("jq-1.2.3")]),
+            json!(["pkg:generic/node@4.5.6", "required", hashes, from("node-4.5.6")]),
+        ]
+    );
+    let named = json!(["pkg:generic/node@4.5.6", "required", null, null]);
+    assert_eq!(components(&without), [json!(["pkg:generic/deno@7.8.8", "required", null, null]), named]);
+
+    let strange = runners.replacen("https://user:s3cret@", "https://user:s3/cret@", 1);
+    std::fs::write(root.path().join("x/runners.lock"), strange).unwrap();
+    let output = sbomer("sbom", root.path(), &["a", "--add", root.path().join("x/runners.lock").to_str().unwrap()]);
+    assert_fails(&output, 1, "x/runners.lock: the tool `jq`: it has an address of a form");
+    assert!(!text(&output.stderr).contains("s3/cret"));
+}
+
+#[test]
 fn a_file_to_add_that_is_not_there_or_not_known_fails_and_is_named() {
     let root = repository(&[
         ("sbomer.yaml", "components:\n  app: []\n"),
