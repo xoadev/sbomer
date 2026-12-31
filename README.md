@@ -10,11 +10,13 @@ is one static binary, with no service, no token and no network.
 ## Install
 
 Each [release](https://github.com/xoadev/sbomer/releases) has a binary for Linux on `x86_64` and on
-`aarch64`, as `uname -m` names them. With [`gh`](https://cli.github.com):
+`aarch64`, as `uname -m` names them. With [`gh`](https://cli.github.com) 2.51 or later, the first
+that can say which workflow signs:
 
 ```sh
 gh release download --repo xoadev/sbomer --pattern "sbomer-*-linux-$(uname -m)" --output sbomer
-gh attestation verify sbomer --repo xoadev/sbomer
+gh attestation verify sbomer --repo xoadev/sbomer \
+  --signer-workflow xoadev/xoa-base/.github/workflows/release.yml
 install -D -m 0755 sbomer ~/.local/bin/sbomer
 ```
 
@@ -213,6 +215,30 @@ the base image included, since it does not say which files end in the last stage
 
 The component still says that it is incomplete: the list does not say which packages were asked for,
 nor does anything say what else is in the base image.
+
+### What built the component
+
+The compiler, the linters or the signing tool of the machine that builds are in no file of the
+repository. `--built-with <file>` takes an SBOM of them, in [CycloneDX](https://cyclonedx.org) JSON
+from 1.2 to 1.7 and from whoever writes it, one of sbomer's included, and can be repeated:
+
+```sh
+sbomer sbom server --built-with runner.cdx.json
+```
+
+Every component of the file is `excluded`, since it is not in what it built, those inside another
+one too. It has its type, its name, with its group before it, its version, its `purl`, or a
+`generic` one when it has none, and its `distribution` references with their hashes. One that the
+component also has, at the same version, is there once, as the component has it and with those
+references.
+
+A name that is an absolute path of the machine is written as its last part, `jq` for `/usr/bin/jq`.
+A path like that in the group, the version or the `purl` is an error, as an address of an unknown
+form is.
+
+Nothing else of the file is taken: what it is an SBOM of, the hashes, licenses, scopes and relations
+of its components, its services and its vulnerabilities. A file that is not CycloneDX, or a
+component with no name, is an error. `list`, `check` and `init` do not look at it.
 
 ### Options
 

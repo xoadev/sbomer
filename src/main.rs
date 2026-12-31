@@ -1,5 +1,6 @@
 mod action;
 mod address;
+mod built_with;
 mod check;
 mod config;
 mod cyclonedx;
@@ -71,6 +72,9 @@ enum Command {
         /// One more lockfile of the component, wherever it is: what its build leaves behind. It can be repeated
         #[arg(long, value_name = "FILE")]
         add: Vec<PathBuf>,
+        /// An SBOM in CycloneDX JSON of what built the component and does not ship in it. It can be repeated
+        #[arg(long, value_name = "FILE")]
+        built_with: Vec<PathBuf>,
     },
 }
 
@@ -119,9 +123,13 @@ fn run(command: &Command) -> Result<Outcome, String> {
             let config = read_config(&common.root)?;
             check::run(&common.root, &config, common.json)
         }
-        Command::Sbom { component, root, component_version, add } => {
-            sbom::run(root, &read_config(root)?, component, component_version.as_deref(), add)
-        }
+        Command::Sbom { component, root, component_version, add, built_with } => sbom::run(
+            root,
+            &read_config(root)?,
+            component,
+            component_version.as_deref(),
+            &sbom::Files { add, built_with },
+        ),
     }
 }
 

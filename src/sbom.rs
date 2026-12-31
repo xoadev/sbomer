@@ -5,7 +5,7 @@ use crate::missing::Missing;
 use crate::package::{self, Hash, Kind, Package, Packages, Relations, Scope};
 use crate::problem::Problem;
 use crate::reference::{self, Version};
-use crate::{Outcome, action, cyclonedx, lockfile, tracked};
+use crate::{Outcome, action, built_with, cyclonedx, lockfile, tracked};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use time::OffsetDateTime;
@@ -38,19 +38,21 @@ const TOOLS: [&str; 24] = [
     "yarn",
 ];
 
-pub fn run(
-    root: &Path,
-    config: &Config,
-    name: &str,
-    version: Option<&str>,
-    added: &[PathBuf],
-) -> Result<Outcome, String> {
+/// Those that are given apart from what the component names.
+pub struct Files<'path> {
+    /// Its other lockfiles.
+    pub add: &'path [PathBuf],
+    /// The SBOMs of what built it.
+    pub built_with: &'path [PathBuf],
+}
+
+pub fn run(root: &Path, config: &Config, name: &str, version: Option<&str>, files: &Files) -> Result<Outcome, String> {
     let made = made(std::env::var("SOURCE_DATE_EPOCH").ok().as_deref())?;
     let component = config.components.iter().find(|component| component.name == name).ok_or_else(|| {
         let names: Vec<_> = config.components.iter().map(|component| component.name.as_str()).collect();
         format!("{FILE} has no component `{name}`, only {}", names.join(", "))
     })?;
-    let written = packages(root, component, added).and_then(|(packages, warnings)| {
+    let written = packages(root, component, files).and_then(|(packages, warnings)| {
         let document = cyclonedx::write(&Product { name, version, made }, &packages);
         document.map(|document| (document, warnings)).map_err(|error| format!("sbomer: {error}\n"))
     });
@@ -70,7 +72,7 @@ fn made(source_date_epoch: Option<&str>) -> Result<OffsetDateTime, String> {
 
 /// Everything a component names and is added to it, and the lines that warn of what it does not have. An error is the
 /// lines that say all that is wrong.
-fn packages(root: &Path, component: &Component, added: &[PathBuf]) -> Result<(Packages, String), String> {
+fn packages(root: &Path, component: &Component, files: &Files) -> Result<(Packages, String), String> {
     let mut gathered = Gathered::default();
     let mut readings = Vec::new();
     for reference in &component.references {
@@ -91,12 +93,13 @@ fn packages(root: &Path, component: &Component, added: &[PathBuf]) -> Result<(Pa
         let installs = dockerfile.installs.into_iter().map(|(line, install)| (format!("{file}:{line}"), install));
         gathered.missing.installs.extend(installs);
     }
-    for path in added {
-        let file = path.to_string_lossy();
-        let read = std::fs::read_to_string(path).map_err(|error| error.to_string());
-        gathered.keep_error(&file, |gathered| gathered.lockfile(&file, &read?));
+    for path in files.add {
+        gathered.given(path, |gathered, file, text| gathered.lockfile(file, text));
     }
-    let missing = gathered.missing.warnings(component, added);
+    for path in files.built_with {
+        gathered.given(path, |gathered, _, text| built_with::read(text, &mut gathered.packages));
+    }
+    let missing = gathered.missing.warnings(component, files.add);
     gathered.packages.direct_is_partial |= !missing.is_empty();
     let warnings = gathered.packages.warnings.concat() + &missing;
     if gathered.errors.is_empty() { Ok((gathered.packages, warnings)) } else { Err(gathered.errors) }
@@ -121,6 +124,13 @@ impl Gathered {
         if let Err(error) = read(self) {
             self.errors += &format!("sbomer: {file}: {error}\n");
         }
+    }
+
+    /// The same with a file that is not of the repository.
+    fn given(&mut self, path: &Path, read: impl FnOnce(&mut Self, &str, &str) -> Result<(), String>) {
+        let file = path.to_string_lossy();
+        let text = std::fs::read_to_string(path).map_err(|error| error.to_string());
+        self.keep_error(&file, |gathered| read(gathered, &file, &text?));
     }
 
     fn reference(&mut self, reference: &Reference, versions: &[Version], text: &str) -> Result<(), String> {
@@ -191,6 +201,7 @@ fn add_named(name: &str, versions: &[Version], packages: &mut Packages) -> Resul
             name: package.to_owned(),
             version: text.map(str::to_owned),
             hashes: BTreeSet::new(),
+            downloads: BTreeMap::new(),
             patches: BTreeSet::new(),
             direct: true,
             scope: if TOOLS.contains(&package) { Scope::Excluded } else { Scope::Required },
@@ -224,6 +235,7 @@ fn add_image(image: &Image, packages: &mut Packages) -> Result<(), String> {
         name: image.name.clone(),
         version: tag.or(digest).map(str::to_owned),
         hashes: hash.map(|hex| Hash { algorithm: "SHA-256", hex: hex.to_owned() }).into_iter().collect(),
+        downloads: BTreeMap::new(),
         patches: BTreeSet::new(),
         direct: true,
         scope: if image.ships { Scope::Required } else { Scope::Excluded },

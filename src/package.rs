@@ -13,6 +13,8 @@ pub enum Kind {
     /// A runtime or a tool, by its name.
     Program,
     Image,
+    /// Another of CycloneDX's types, by its name there.
+    Other(&'static str),
 }
 
 /// In order: a package that is in both is `Required`.
@@ -83,6 +85,8 @@ pub struct Package {
     pub version: Option<String>,
     /// Of the package as it is published, even when it is patched.
     pub hashes: BTreeSet<Hash>,
+    /// The addresses it is downloaded from, when they are not in its purl, with the hashes of what each gives.
+    pub downloads: BTreeMap<String, BTreeSet<Hash>>,
     /// What says which patches the repository applies to it.
     pub patches: BTreeSet<String>,
     /// The component asks for it itself, not only through another package.
@@ -105,12 +109,19 @@ impl Package {
             name: name.to_owned(),
             version: version.map(str::to_owned),
             hashes: BTreeSet::new(),
+            downloads: BTreeMap::new(),
             patches: BTreeSet::new(),
             direct: false,
             scope: Scope::Required,
             license: None,
             needs: BTreeSet::new(),
             relations: Relations::Unknown,
+        }
+    }
+
+    fn add_downloads(&mut self, downloads: BTreeMap<String, BTreeSet<Hash>>) {
+        for (address, hashes) in downloads {
+            self.downloads.entry(address).or_default().extend(hashes);
         }
     }
 }
@@ -141,6 +152,7 @@ impl Packages {
         known.direct |= package.direct;
         known.scope = known.scope.max(package.scope);
         known.hashes.extend(package.hashes);
+        known.add_downloads(package.downloads);
         known.patches.extend(package.patches);
         known.needs.extend(package.needs);
         known.license = known.license.take().or(package.license);
@@ -159,6 +171,20 @@ impl Packages {
 
     pub fn is_empty(&self) -> bool {
         self.by_purl.is_empty()
+    }
+
+    /// Adds what built the component. What ships at the same version is the same package, which only gets the addresses
+    /// that the builder downloaded it from.
+    pub fn add_builder(&mut self, mut package: Package) {
+        if !self.by_purl.contains_key(&package.purl) {
+            package.purl = without_download(&package.purl);
+        }
+        match self.by_purl.get_mut(&package.purl) {
+            Some(known) => known.add_downloads(package.downloads),
+            None => {
+                self.by_purl.insert(package.purl.clone(), package);
+            }
+        }
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &Package> {
@@ -326,6 +352,36 @@ pub fn purl(kind: &str, path: &str, version: Option<&str>, qualifiers: &[(&str, 
     build().map_err(|error: packageurl::Error| format!("`{path}` has no package URL: {error}"))
 }
 
+/// A purl from someone else as sbomer writes it, with its addresses as they can be written.
+pub fn without_secrets(written: &str) -> Result<String, String> {
+    let purl: PackageUrl = written.parse().map_err(|_| "its `purl` is not one".to_owned())?;
+    let path = purl.namespace().map_or(purl.name().to_owned(), |namespace| format!("{namespace}/{}", purl.name()));
+    // Reading a purl drops the slashes that say that a path is absolute: `pkg:generic//home/…`.
+    let after_type = written.trim_start_matches("pkg:").trim_start_matches('/').split_once('/').map(|(_, rest)| rest);
+    let has_path = after_type.is_some_and(|rest| rest.starts_with('/'));
+    let parts = [Some(path.as_str()), Some(purl.name()), purl.version(), purl.subpath()];
+    if has_path || parts.into_iter().flatten().any(address::is_private) {
+        return Err("its `purl` has an address or a path in it, which is not written here".to_owned());
+    }
+    let mut shown = purl.clone();
+    for (key, value) in purl.qualifiers() {
+        shown.add_qualifier(key.clone(), address::qualifier(key, value)?).map_err(|_| "its `purl` is not one")?;
+    }
+    Ok(shown.to_string())
+}
+
+/// Without where a `generic` package comes from, which is all that can make it another one of the same name and version.
+fn without_download(written: &str) -> String {
+    let purl = written.parse::<PackageUrl>().ok().filter(|purl| purl.ty() == "generic" && purl.version().is_some());
+    let Some(purl) = purl else { return written.to_owned() };
+    let mut plain = purl.clone();
+    plain.clear_qualifiers();
+    for (key, value) in purl.qualifiers().iter().filter(|(key, _)| !["download_url", "checksum"].contains(&&***key)) {
+        plain.add_qualifier(key.clone(), value.clone()).expect("it was in a valid purl");
+    }
+    plain.to_string()
+}
+
 #[cfg(test)]
 impl Packages {
     /// What a lockfile's reader reads from a text.
@@ -348,6 +404,7 @@ mod tests {
             name: "a".to_owned(),
             version: None,
             hashes: BTreeSet::new(),
+            downloads: BTreeMap::new(),
             patches: BTreeSet::new(),
             direct,
             scope,
