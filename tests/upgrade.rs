@@ -605,3 +605,36 @@ fn a_list_of_tags_that_is_not_whole_fails() {
     assert!(text(&output.stdout).contains("failed: node: "), "{}", text(&output.stdout));
     assert!(text(&output.stdout).contains("not its whole list of tags"));
 }
+
+#[test]
+fn an_image_whose_next_version_may_not_be_out_is_left() {
+    let registries = Registries::new();
+    registries.docker("library/ubuntu", &[("26.04", Some(99)), ("26.10", Some(9))]);
+    registries.docker("acme/ubuntu", &[("26.04", Some(99)), ("26.10", Some(9))]);
+    let config = "components:
+  a:
+    - ubuntu: Dockerfile#ubuntu
+    - system: a.sh#SYSTEM
+    - whole: a.sh#WHOLE
+    - other: a.sh#OTHER
+sources:
+  system: docker/ubuntu
+  whole: docker/library/ubuntu
+  other: docker/acme/ubuntu
+";
+    let root = repository(&[
+        ("sbomer.yaml", config),
+        ("Dockerfile", "FROM docker.io/library/ubuntu:26.04\n"),
+        ("a.sh", "SYSTEM=26.04\nWHOLE=26.04\nOTHER=26.04\n"),
+    ]);
+    let output = registries.sbomer("upgrade", root.path(), &["--no-major"]);
+    let said = text(&output.stdout);
+    for name in ["ubuntu", "system", "whole"] {
+        assert!(
+            said.contains(&format!("left: {name}: 26.04: Docker Hub has its versions before they are out")),
+            "{said}"
+        );
+    }
+    assert!(said.contains("upgraded: other: 26.04 -> 26.10"), "{said}");
+    assert_eq!(output.status.code(), Some(0));
+}

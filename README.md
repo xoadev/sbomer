@@ -294,6 +294,8 @@ What is left as it is:
 - A package that a declared lockfile has too, or may have when sbomer cannot read it.
 - A package of npm whose `latest` is not a plain number.
 - An image of another registry, since they do not date their tags.
+- The image `ubuntu`: Docker Hub has its versions before they are out and does not mark them, and
+  leaving an LTS is for whoever uses it to decide.
 - A number that is a part of something longer (`X.Y.Z-slim` in a compose file), or with a digest, a
   hash or a commit in its line, which would no longer be true. A Dockerfile's images are read whole,
   with their variant and their digest. A hash in a line of its own is not seen, unless a `\`

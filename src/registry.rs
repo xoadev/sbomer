@@ -31,6 +31,12 @@ const KNOWN: [(&str, Registry, &str); 10] = [
     ("uv", Registry::PyPi, "uv"),
 ];
 
+/// Images of Docker Hub whose newest number may not be a release to take, each with the reason.
+const LEFT_IMAGES: [(&str, &str); 1] = [(
+    "ubuntu",
+    "Docker Hub has its versions before they are out and does not mark them, and whoever uses it decides when to leave an LTS",
+)];
+
 // None of them lets a part start with a dot or a dash, nor have what means something in an address.
 static NPM_NAME: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?-u)^(?:@[A-Za-z0-9_][\w.-]*/)?[A-Za-z0-9_][\w.-]*$"));
 static CARGO_NAME: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?-u)^[A-Za-z][\w-]*$"));
@@ -130,7 +136,7 @@ impl Source {
             Registry::Cargo => cargo(package, network)?,
             Registry::PyPi => pypi(package, network)?,
             Registry::GitHub => github(package, network)?,
-            Registry::DockerHub => return Ok(Offer::of_image(package, vec!["", "v"], "", network)?),
+            Registry::DockerHub => return Offer::of_image(package, vec!["", "v"], "", network),
         }))
     }
 }
@@ -182,7 +188,11 @@ impl Offer {
         prefixes: Vec<&'static str>,
         suffix: &str,
         network: &mut Network,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, Stop> {
+        let name = repository.strip_prefix("library/").unwrap_or(repository);
+        if let Some((_, reason)) = LEFT_IMAGES.iter().find(|(left, _)| *left == name) {
+            return Err(Stop::Left((*reason).to_owned()));
+        }
         let tags = tags(repository, network)?;
         Ok(Offer::Tags { repository: repository.to_owned(), tags, prefixes, suffix: suffix.to_owned() })
     }
