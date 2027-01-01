@@ -1,6 +1,8 @@
 // Each file of tests compiles it, and uses what it needs.
 #![allow(dead_code, reason = "not every file of tests uses everything")]
 
+pub mod registries;
+
 use std::path::Path;
 use std::process::{Command, Output};
 use tempfile::TempDir;

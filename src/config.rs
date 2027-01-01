@@ -3,11 +3,12 @@
 use crate::dockerfile;
 use crate::document::Format;
 use crate::package;
+use crate::registry::Source;
 use indexmap::IndexMap;
 use regex::Regex;
 use serde::Deserialize;
 use serde_saphyr::Spanned;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Component as PathPart, Path};
 use time::Date;
@@ -19,6 +20,8 @@ pub const FILE: &str = "sbomer.yaml";
 pub struct Config {
     pub components: Vec<Component>,
     pub exceptions: Vec<Exception>,
+    /// Where the versions of a name without a type are published, when nothing else says it.
+    pub sources: HashMap<String, Source>,
 }
 
 impl Config {
@@ -106,6 +109,8 @@ struct Document {
     components: IndexMap<String, Vec<Spanned<Entry>>>,
     #[serde(default)]
     exceptions: Vec<Spanned<ExceptionEntry>>,
+    #[serde(default)]
+    sources: IndexMap<String, Spanned<String>>,
 }
 
 #[derive(Deserialize)]
@@ -133,7 +138,31 @@ pub fn parse(text: &str) -> Result<Config, String> {
         });
         components.push(Component { name, references: references.collect::<Result<_, _>>()? });
     }
-    Ok(Config { components, exceptions: exceptions(document.exceptions)? })
+    let sources = sources(document.sources, &components)?;
+    Ok(Config { components, exceptions: exceptions(document.exceptions)?, sources })
+}
+
+fn sources(
+    entries: IndexMap<String, Spanned<String>>,
+    components: &[Component],
+) -> Result<HashMap<String, Source>, String> {
+    let sources = entries.into_iter().map(|(name, entry)| {
+        let line = entry.referenced.line();
+        let references = components.iter().flat_map(|component| &component.references);
+        let mut versions = references.filter(|reference| matches!(reference.target, Target::Version { .. }));
+        if !versions.any(|reference| reference.name() == name) {
+            return Err(format!("line {line}: no component names a version `{name}`: remove its source"));
+        }
+        if package::typed(&name).is_ok_and(|typed| typed.is_some()) {
+            return Err(format!("line {line}: the type of `{name}` is its source already: remove this one"));
+        }
+        let source = package::typed(&entry.value).map_err(|error| format!("line {line}: {error}"))?;
+        let source = source.and_then(|(kind, package)| Source::of(kind, package)).ok_or_else(|| {
+            format!("line {line}: a source is npm/name, cargo/name, pypi/name, github/owner/name or docker/name")
+        })?;
+        Ok((name, source.map_err(|error| format!("line {line}: {error}"))?))
+    });
+    sources.collect()
 }
 
 fn exceptions(entries: Vec<Spanned<ExceptionEntry>>) -> Result<Vec<Exception>, String> {
@@ -252,6 +281,22 @@ mod tests {
         for empty in [node.replace("why", "' '"), node.replace("node", "''")] {
             assert!(with(&empty).unwrap_err().contains("line 3: an exception needs a name and a reason"));
         }
+    }
+
+    #[test]
+    fn a_source_is_of_a_name_without_a_type_and_in_a_registry_that_is_asked() {
+        let with = |name: &str, source: &str| {
+            parse(&format!("components:\n  a:\n    - {name}: a.sh#A\nsources:\n  tool: {source}\n"))
+        };
+        assert_eq!(with("tool", "github/acme/tool").unwrap().sources["tool"].to_string(), "github/acme/tool");
+        assert!(with("other", "npm/tool").unwrap_err().contains("line 5: no component names a version `tool`"));
+        for source in ["tool", "maven/acme/tool"] {
+            assert!(with("tool", source).unwrap_err().contains("line 5: a source is npm/name"), "{source}");
+        }
+        assert!(with("tool", "github/acme").unwrap_err().contains("write github/namespace/name"));
+        assert!(with("tool", "github/../tool").unwrap_err().contains("is not a name that github can have"));
+        let typed = "components:\n  a:\n    - npm/a: a.sh#A\nsources:\n  npm/a: npm/b\n";
+        assert!(error(typed).contains("line 5: the type of `npm/a` is its source already"));
     }
 
     #[test]

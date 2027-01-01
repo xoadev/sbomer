@@ -2,8 +2,9 @@
 
 A command-line tool that keeps the versions of a repository honest. One file, `sbomer.yaml`, names
 its components and points at where each version is written, without repeating it. sbomer reads that
-file and the ones it points at, says what does not add up and writes the SBOM of each component. It
-is one static binary, with no service, no token and no network.
+file and the ones it points at, says what does not add up, writes the SBOM of each component and
+moves the versions to newer ones. It is one static binary, with no service and no token, and only
+`sbomer upgrade` opens the network.
 
 **In testing**: until 1.0, a release may change `sbomer.yaml` or the output.
 
@@ -82,12 +83,25 @@ exceptions:
     reason: The server waits for the platform's next runtime.
 ```
 
+### Sources
+
+Where `upgrade` finds the versions of a name without a type, when it does not know it by itself:
+
+```yaml
+sources:
+  shfmt: github/mvdan/sh
+```
+
+A source is `npm/name`, `cargo/name`, `pypi/name`, `github/owner/name`, for its releases, or
+`docker/name`, for the tags of an image of Docker Hub. It is not the name's package in the SBOM.
+
 ## Commands
 
 - `sbomer init`: proposes a `sbomer.yaml`, to be edited by hand.
 - `sbomer list`: each component's versions, and the file and line each comes from.
 - `sbomer check`: fails when the versions do not add up, to stop a pull request.
 - `sbomer sbom <component>`: writes the component's SBOM to stdout, in CycloneDX 1.6 JSON.
+- `sbomer upgrade [name…]`: moves the versions to newer ones, in every place that has them at once.
 
 ```sh
 sbomer init
@@ -240,15 +254,57 @@ Nothing else of the file is taken: what it is an SBOM of, the hashes, licenses, 
 of its components, its services and its vulnerabilities. A file that is not CycloneDX, or a
 component with no name, is an error. `list`, `check` and `init` do not look at it.
 
+### Newer versions
+
+```sh
+sbomer upgrade --dry-run
+sbomer upgrade --no-major
+sbomer upgrade node
+```
+
+`upgrade` moves the versions that have a name, and not yet the packages of a lockfile. It asks the
+registries with [`curl`](https://curl.se), which has to be in the `PATH`, without its configuration
+nor any credential. Each name ends in one line: upgraded, up to date, left or failed, with the
+reason. `--dry-run` says the same and writes nothing.
+
+The versions of a name come from the first of these that there is, and a name with none is left:
+
+1. Its images of Docker Hub, if a Dockerfile is one of its places. The version has to be there with
+   the variant of each one, and a script with the same name follows them. What `sources` says of the
+   name has to have it too.
+2. What `sources` says.
+3. Its type: `npm`, `cargo`, `pypi` or `github`.
+4. What sbomer knows: the list is in `src/registry.rs`.
+
+It takes the newest version that:
+
+- **Is at least a week old**, by the date of its registry. A tag's is the one of its last push, so
+  one rebuilt yesterday waits. A version without a date is not taken.
+- **Is written as the one there is**: only numbers, as many as before. A pre-release is not taken,
+  nor is what its authors took back, nor what is above npm's `latest`.
+- **Is not older** than any of the name's places, which end all with the same one.
+
+A major, which is another first number that is not zero, is marked as such, and `--no-major` stays
+in the current one. An image with a digest gets the one of its new tag, and a tag that does not move
+keeps its own.
+
+What is left as it is: a name with an exception, even an expired one; a range, `latest` or a commit;
+a package that a declared lockfile has too, or may have; an image of another registry, since they do
+not date their tags; and two names written in the same place.
+
+Only the bytes of each version change, and a file that cannot be written leaves all as they were.
+GitHub answers a limited number of questions an hour to each address, one per name: when it refuses,
+the name fails and can be tried later.
+
 ### Options
 
-`--root <dir>` reads another repository than the current directory. In `list` and `check`, `--json`
-prints JSON, whose `format` changes when something in it is renamed or removed.
+`--root <dir>` reads another repository than the current directory. In `list`, `check` and
+`upgrade`, `--json` prints JSON, whose `format` changes when something in it is renamed or removed.
 
 | Exit code | Means                                       |
 | --------- | ------------------------------------------- |
 | 0         | Fine                                        |
-| 1         | Problems found                              |
+| 1         | Problems found, or a name that `upgrade` failed to look at |
 | 2         | Wrong usage, an unreadable `sbomer.yaml`, or a command that cannot be done |
 
 ## Development

@@ -62,21 +62,26 @@ type Found = (String, Range<usize>);
 /// The versions a reference reads, none for a lockfile. More than one only for an image's variants (`1.2.3` and
 /// `1.2.3-slim`). An error says why the reference is broken.
 pub fn read(root: &Path, reference: &Reference) -> Result<Vec<Version>, String> {
-    let Target::Version { field, .. } = &reference.target else {
+    if let Target::Lockfile = reference.target {
         let path = inside(root, &reference.file)?;
         return if path.is_file() { Ok(Vec::new()) } else { Err("it is not a file".to_owned()) };
-    };
-    let text = read_file(root, &reference.file)?;
+    }
+    read_in(&read_file(root, &reference.file)?, reference)
+}
+
+/// The same, in the text of its file.
+pub fn read_in(text: &str, reference: &Reference) -> Result<Vec<Version>, String> {
+    let Target::Version { field, .. } = &reference.target else { return Ok(Vec::new()) };
     let found = match field {
         Field::Path(format, keys) => {
-            let bytes = document::locate(*format, &text, keys)?;
-            vec![plain(&text, bytes)?]
+            let bytes = document::locate(*format, text, keys)?;
+            vec![plain(text, bytes)?]
         }
-        Field::Image(name) => image(&text, name)?,
-        Field::Variable(name) => variable(&reference.file, &text, name)?,
-        Field::Expression(expression) => matches(&text, expression),
+        Field::Image(name) => image(text, name)?,
+        Field::Variable(name) => variable(&reference.file, text, name)?,
+        Field::Expression(expression) => matches(text, expression),
     };
-    let versions = grouped(&text, found)?;
+    let versions = grouped(text, found)?;
     let is_image = matches!(field, Field::Image(_));
     let all_same = versions.iter().enumerate().all(|(index, version)| {
         // `grouped` leaves no two with the same text.

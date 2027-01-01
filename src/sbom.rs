@@ -247,7 +247,7 @@ fn add_image(image: &Image, packages: &mut Packages) -> Result<(), String> {
 
 /// An `oci` one with the digest, or else a `docker` one with the tag: each type identifies an image by one of them.
 fn image_purl(name: &str, tag: Option<&str>, digest: Option<&str>) -> Result<String, String> {
-    let host = name.split_once('/').filter(|(host, _)| host.contains(['.', ':']) || *host == "localhost");
+    let host = dockerfile::host(name);
     if let Some(digest) = digest {
         let repository = match host {
             Some(_) => name.to_owned(),

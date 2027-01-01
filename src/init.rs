@@ -79,7 +79,7 @@ fn propose(root: &Path) -> Result<(Config, Vec<String>), String> {
     let names = component_names(&repository_name(root), &by_directory.keys().copied().collect::<Vec<_>>());
     let components = by_directory.into_iter().zip(names);
     let components = components.map(|((_, references), name)| Component { name, references }).collect();
-    Ok((Config { components, exceptions: Vec::new() }, finder.notes))
+    Ok((Config { components, exceptions: Vec::new(), sources: HashMap::new() }, finder.notes))
 }
 
 /// The directory a file is of, empty for the root. Gradle keeps its files in one of its own, inside the project's.

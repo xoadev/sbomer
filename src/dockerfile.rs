@@ -85,6 +85,11 @@ pub fn named<'images>(images: &'images [Image], name: &str) -> Vec<&'images Imag
     }
 }
 
+/// The registry of an image, when its name has one, and the rest of it.
+pub fn host(name: &str) -> Option<(&str, &str)> {
+    name.split_once('/').filter(|(host, _)| host.contains(['.', ':']) || *host == "localhost")
+}
+
 pub fn images(text: &str) -> Vec<Image> {
     read(text).images
 }

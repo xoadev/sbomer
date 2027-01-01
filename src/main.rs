@@ -11,13 +11,17 @@ mod init;
 mod list;
 mod lockfile;
 mod missing;
+mod network;
+mod number;
 mod package;
 mod pattern;
 mod problem;
 mod reference;
+mod registry;
 mod sbom;
 mod shell;
 mod tracked;
+mod upgrade;
 
 use clap::builder::NonEmptyStringValueParser;
 use clap::{Args, Parser, Subcommand};
@@ -39,7 +43,7 @@ const WRONG_USAGE: u8 = 2;
 
 /// Reads sbomer.yaml, which names a repository's components and where each of their versions is written.
 ///
-/// Exit codes: 0 fine, 1 problems found, 2 wrong usage or an unreadable sbomer.yaml.
+/// Exit codes: 0 fine, 1 problems found, 2 wrong usage, an unreadable sbomer.yaml or a command that cannot be done.
 #[derive(Parser)]
 #[command(name = "sbomer", version = VERSION)]
 struct Cli {
@@ -75,6 +79,20 @@ enum Command {
         /// An SBOM in CycloneDX JSON of what built the component and does not ship in it. It can be repeated
         #[arg(long, value_name = "FILE")]
         built_with: Vec<PathBuf>,
+    },
+    /// Move the versions to newer ones, in every place at once. It asks their registries, with curl
+    Upgrade {
+        /// Only these, by their name in sbomer.yaml
+        #[arg(value_name = "NAME")]
+        names: Vec<String>,
+        #[command(flatten)]
+        common: Common,
+        /// Say what would be done, and write nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// Stay in the major version that there is
+        #[arg(long)]
+        no_major: bool,
     },
 }
 
@@ -129,6 +147,12 @@ fn run(command: &Command) -> Result<Outcome, String> {
             component,
             component_version.as_deref(),
             &sbom::Files { add, built_with },
+        ),
+        Command::Upgrade { names, common, dry_run, no_major } => upgrade::run(
+            &common.root,
+            &read_config(&common.root)?,
+            names,
+            &upgrade::Options { dry_run: *dry_run, no_major: *no_major, json: common.json },
         ),
     }
 }
