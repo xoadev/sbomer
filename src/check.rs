@@ -57,7 +57,7 @@ pub fn problems(root: &Path, config: &Config, today: Date) -> Result<Vec<Problem
 }
 
 /// What two references to the same name are compared by.
-fn comparable<'version>(reference: &Reference, version: &'version Version) -> &'version str {
+pub fn comparable<'version>(reference: &Reference, version: &'version Version) -> &'version str {
     if is_image(reference) { reference::without_variant(&version.text) } else { &version.text }
 }
 
@@ -103,7 +103,7 @@ fn place(file: &str, version: &Version) -> String {
     format!("{text} in {file}:{}", version.positions[0].line)
 }
 
-fn unique(values: impl Iterator<Item = String>) -> Vec<String> {
+pub fn unique(values: impl Iterator<Item = String>) -> Vec<String> {
     values.collect::<IndexSet<_>>().into_iter().collect()
 }
 
@@ -167,7 +167,7 @@ fn unpinned(root: &Path, readings: &[Reading]) -> Vec<Problem> {
 }
 
 /// Whether a version always means the same thing. One with no digit at all is a name, which moves (`latest`, `edge`).
-fn is_pinned(version: &str) -> bool {
+pub fn is_pinned(version: &str) -> bool {
     let is_name = !version.contains(|character: char| character.is_ascii_digit()) || MOVING_NAME.is_match(version);
     let is_variable = version.contains('$');
     !(is_name || is_variable || ONLY_MAJOR.is_match(version) || RANGE.is_match(version))
