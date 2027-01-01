@@ -145,7 +145,7 @@ struct Locked<'config> {
 }
 
 enum LockedPackages {
-    /// By their purls without their version.
+    /// By their purls without their version, in lower case.
     Known(BTreeSet<String>),
     /// The text of one that sbomer cannot read.
     Text(String),
@@ -221,14 +221,14 @@ impl<'config> Repository<'config> {
         if !matches!(source.registry, Registry::Npm | Registry::Cargo | Registry::PyPi) {
             return Ok(None);
         }
-        let purl = package::purl(source.registry.kind(), &source.package, None, &[])?;
+        let purl = package::purl(source.registry.kind(), &source.package, None, &[])?.to_lowercase();
         let reason = self.lockfiles.iter().find_map(|Locked { file, packages }| {
             let may_have_it = match packages {
                 LockedPackages::Known(packages) if packages.contains(&purl) => {
                     return Some(format!("{source} is also in {file}, which has to move with it"));
                 }
                 LockedPackages::Known(_) => false,
-                LockedPackages::Text(text) => text.contains(&source.package),
+                LockedPackages::Text(text) => source.is_named_in(text),
                 // Bun's old one, which only has packages of npm.
                 LockedPackages::Unknown => source.registry == Registry::Npm || !file.ends_with("bun.lockb"),
             };
@@ -242,9 +242,9 @@ fn locked_packages(file: &str, bytes: Vec<u8>) -> LockedPackages {
     let Ok(text) = String::from_utf8(bytes) else { return LockedPackages::Unknown };
     let mut packages = Packages::default();
     match lockfile::read(file, &text, &HashMap::new(), &mut packages) {
-        Ok(()) => {
-            LockedPackages::Known(packages.iter().map(|package| without_version(&package.purl).to_owned()).collect())
-        }
+        Ok(()) => LockedPackages::Known(
+            packages.iter().map(|package| without_version(&package.purl).to_lowercase()).collect(),
+        ),
         Err(_) => LockedPackages::Text(text),
     }
 }
@@ -333,27 +333,39 @@ fn what_it_belongs_to(text: &str, position: &Position) -> Option<&'static str> {
     static LONGER_AFTER: LazyLock<Regex> = LazyLock::new(|| pattern(r"^(?:[\w+@${-]|\.[\dxX*])"));
     static LONGER_BEFORE: LazyLock<Regex> = LazyLock::new(|| pattern(r"\d\.?$"));
     static HASH: LazyLock<Regex> = LazyLock::new(|| {
-        pattern(r"(?i)\b(?:md5|sha-?(?:1|224|256|384|512)|[0-9a-f]{40}|[0-9a-f]{64}|[0-9a-f]{128})\b")
+        pattern(r"(?i)\b(?:md5|sha-?(?:1|224|256|384|512))\b|(?:@|\b(?:rev|ref|commit)\W{1,3})[0-9a-f]{7,}\b")
     });
+    static HEXADECIMAL: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?i)\b[0-9a-f]{7,}\b"));
+    // A date has only digits, and a word only letters.
+    let is_hash = |word: &str| {
+        let digits = word.bytes().filter(u8::is_ascii_digit).count();
+        word.len() >= 40 || (digits > 0 && digits < word.len())
+    };
     if LONGER_AFTER.is_match(&text[position.end..]) || LONGER_BEFORE.is_match(&text[..position.start]) {
-        Some("it is a part of a longer version")
-    } else if HASH.is_match(&with_its_checksum(text, position)) {
-        Some("there is a digest, a hash or a commit in its line")
-    } else {
-        None
+        return Some("it is a part of a longer version");
     }
+    let line = whole_line(text, position);
+    let has_hash = HASH.is_match(&line) || HEXADECIMAL.find_iter(&line).any(|word| is_hash(word.as_str()));
+    has_hash.then_some("there is a digest, a hash or a commit in its line")
 }
 
-/// The line of a version, with those that a `\` joins to it and that say the hash of what it downloads.
-fn with_its_checksum(text: &str, position: &Position) -> String {
-    let lines: Vec<_> = text.lines().collect();
+/// The line of a position, with those that a `\` joins to it. A comment between them does not part them.
+fn whole_line(text: &str, position: &Position) -> String {
     let own = position.line - 1;
-    let says_hash = |line: &&&str| line.contains("--hash") || line.contains("--checksum");
-    let continues = |line: &str| line.trim_end().ends_with('\\');
-    let before = lines[..own].iter().rev().take_while(|line| continues(line)).filter(says_hash);
-    let last = lines[own..].iter().take_while(|line| continues(line)).count();
-    let after = lines[own + 1..].iter().take(last).filter(says_hash);
-    before.chain([&lines[own]]).chain(after).copied().collect::<Vec<_>>().join("\n")
+    let mut whole = Vec::new();
+    let mut continues = false;
+    for (index, line) in text.lines().enumerate() {
+        if !continues {
+            if index > own {
+                break;
+            }
+            whole.clear();
+        }
+        whole.push(line);
+        let is_between = continues && (line.trim().is_empty() || line.trim_start().starts_with('#'));
+        continues = is_between || line.trim_end().ends_with('\\');
+    }
+    whole.join("\n")
 }
 
 /// A source, and what it has.
@@ -484,6 +496,10 @@ fn spots<'read>(repository: &'read Repository, name: &str) -> Result<Vec<Spot<'r
     if spots.iter().any(|spot| !spot.written.number.has_form_of(&spots[0].written.number)) {
         return Err(Stop::Left("its versions are written with a different count of numbers".to_owned()));
     }
+    let numbers = || spots.iter().map(|spot| &spot.written.number);
+    if numbers().any(|one| numbers().any(|other| one != other && one.is_same_version(other))) {
+        return Err(Stop::Left("it has the same version written in two ways".to_owned()));
+    }
     Ok(spots)
 }
 
@@ -553,24 +569,30 @@ fn choose<'read>(
         let Some(newest) = numbers.iter().max() else {
             return Err(Stop::Left(format!("{label} has no version with as many numbers as {newest_here}")));
         };
-        if newest < newest_here {
+        if newest_here.is_newer_than(newest) {
             return Err(Stop::Left(format!("the newest of {label} is {newest}, older than the one here")));
         }
         candidates.extend(numbers);
     }
     // Places that differ can all move to the newest of them.
-    candidates.retain(|number| number > newest_here || (number == newest_here && current.len() > 1));
+    candidates.retain(|number| number.is_newer_than(newest_here) || (number == newest_here && current.len() > 1));
     let mut reason = None;
-    for number in candidates.into_iter().rev() {
-        let refused = if no_major && current.iter().any(|current| number.is_major_from(current)) {
+    for number in candidates.iter().rev() {
+        let is_twin = |other: &Number| other != number && other.is_same_version(number);
+        let refused = if candidates.iter().any(is_twin) {
+            "is written in two ways in its registry".to_owned()
+        } else if no_major && current.iter().any(|current| number.is_major_from(current)) {
             "is another major version".to_owned()
         } else {
-            match ask_all(&number, asked, now, network)? {
-                Ok(digests) => return Ok((Some(Chosen { number, digests }), reason)),
+            match ask_all(number, asked, now, network)? {
+                Ok(digests) => return Ok((Some(Chosen { number: number.clone(), digests }), reason)),
                 Err(refused) => refused,
             }
         };
         reason.get_or_insert_with(|| format!("{number} {refused}"));
+    }
+    if reason.is_none() && current.len() > 1 {
+        reason = Some(format!("its places differ, and no source has {newest_here} written like that"));
     }
     Ok((None, reason))
 }

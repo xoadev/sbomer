@@ -2,15 +2,14 @@
 
 use crate::pattern::pattern;
 use regex::Regex;
-use std::cmp::Ordering;
 use std::fmt;
 use std::sync::LazyLock;
 
 static NUMBER: LazyLock<Regex> = LazyLock::new(|| pattern(r"^[0-9]+(?:\.[0-9]+)*$"));
 static WRITTEN: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?s)^(v?)([0-9]+(?:\.[0-9]+)*)(.*)$"));
 
-/// Compared by its parts: `1.04` is `1.4`.
-#[derive(Clone, Debug)]
+/// In order, by its parts. Two that are written in another way, `1.04` and `1.4`, are the same version but not equal.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Number {
     parts: Vec<u64>,
     text: String,
@@ -29,6 +28,14 @@ impl Number {
         &self.text
     }
 
+    pub fn is_newer_than(&self, other: &Number) -> bool {
+        self.parts > other.parts
+    }
+
+    pub fn is_same_version(&self, other: &Number) -> bool {
+        self.parts == other.parts
+    }
+
     /// `1.2` is not written as `1.2.3` is, and can mean all of its patches.
     pub fn has_form_of(&self, other: &Number) -> bool {
         self.parts.len() == other.parts.len()
@@ -40,26 +47,6 @@ impl Number {
         self.parts.get(..=first) != current.parts.get(..=first)
     }
 }
-
-impl Ord for Number {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.parts.cmp(&other.parts)
-    }
-}
-
-impl PartialOrd for Number {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl PartialEq for Number {
-    fn eq(&self, other: &Self) -> bool {
-        self.parts == other.parts
-    }
-}
-
-impl Eq for Number {}
 
 impl fmt::Display for Number {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {

@@ -122,10 +122,16 @@ impl Source {
             return Err(format!("`{package}` is not a name that {} can have", registry.kind()));
         }
         let package = match registry {
-            Registry::PyPi => PYPI_SEPARATOR.replace_all(package, "-").to_lowercase(),
+            Registry::PyPi => in_pypi(package),
             _ => package.to_owned(),
         };
         Ok(Source { registry, package })
+    }
+
+    /// Whether a text has the name of the package, in any of the forms that its registry takes as the same.
+    pub fn is_named_in(&self, text: &str) -> bool {
+        let text = if self.registry == Registry::PyPi { in_pypi(text) } else { text.to_lowercase() };
+        text.contains(&self.package.to_lowercase())
     }
 
     /// What the registry has, but for what its authors took back or mark as a pre-release.
@@ -171,6 +177,11 @@ pub enum Offer {
         prefixes: Vec<&'static str>,
         suffix: String,
     },
+}
+
+/// See <https://packaging.python.org/en/latest/specifications/name-normalization/>.
+fn in_pypi(name: &str) -> String {
+    PYPI_SEPARATOR.replace_all(name, "-").to_lowercase()
 }
 
 /// What is said of a version when it is asked for.
@@ -266,7 +277,7 @@ fn npm(package: &str, network: &mut Network) -> Result<Vec<Release>, Stop> {
         let number = Number::parse(version)?;
         let is_deprecated = !matches!(deprecated, serde_json::Value::Null | serde_json::Value::Bool(false))
             && deprecated.as_str() != Some("");
-        let is_ahead = number > latest;
+        let is_ahead = number.is_newer_than(&latest);
         let published = document.time.get(version).and_then(|time| date(time.as_str()?));
         (!is_deprecated && !is_ahead).then_some(Release { number, published })
     });

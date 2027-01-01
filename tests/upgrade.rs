@@ -469,6 +469,10 @@ fn a_number_beside_what_would_no_longer_be_true_is_left() {
         ("a.txt", format!("tool==1.2.3 \\\n    --hash=sha256:{hash}")),
         ("a.txt", format!("ADD --checksum=sha256:{hash} \\\n  https://h.example/tool-1.2.3.tar.gz /a")),
         ("a.txt", format!("curl https://h.example/tool-1.2.3.tar.gz; echo {hash}")),
+        ("a.txt", format!("RUN curl -O a-1.2.3.tar.gz \\\n # why\n && echo \"{hash}  a\" \\\n | sha256sum -c")),
+        ("a.txt", format!("RUN echo {hash} >a \\\n  && true \\\n  && curl -O a-1.2.3.tar.gz")),
+        ("a.txt", "rev: 0123abc # v1.2.3".to_owned()),
+        ("a.txt", "uses: acme/tool@0123456 # v1.2.3".to_owned()),
         ("a.txt", "tool 1.2.3.4".to_owned()),
         ("a.txt", "tool 0.1.2.3".to_owned()),
         ("a.txt", "tool 1.2.3rc1".to_owned()),
@@ -483,6 +487,10 @@ fn a_number_beside_what_would_no_longer_be_true_is_left() {
         ("https://h.example/v1.2.3/tool.tar.gz", "https://h.example/v1.3.0/tool.tar.gz"),
         ("RUN get tool@1.2.3 \\\n && echo 1", "RUN get tool@1.3.0 \\\n && echo 1"),
         ("tool-1.2.3.tar.gz", "tool-1.3.0.tar.gz"),
+        (
+            "rev: 0123abc\ntool 1.2.3 20270101 defaced\nrev: 0123abc",
+            "rev: 0123abc\ntool 1.3.0 20270101 defaced\nrev: 0123abc",
+        ),
     ] {
         let config = "components:\n  a:\n    - npm/tool: 'a.txt#/(1\\.\\d+\\.\\d+)/'\n";
         let root = repository(&[("sbomer.yaml", config), ("a.txt", line)]);
@@ -580,6 +588,33 @@ fn the_same_numbers_with_another_zero_are_the_same_version() {
 }
 
 #[test]
+fn a_version_written_in_two_ways_is_not_chosen_at_random() {
+    let registries = Registries::new();
+    let releases =
+        [("24.04", Some(99)), ("24.4", Some(99)), ("25.04", Some(50)), ("26.04", Some(9)), ("26.4", Some(9))];
+    registries.npm("tool", "26.04", &releases);
+    registries.npm("other", "24.4", &[("23.10", Some(99)), ("24.4", Some(99))]);
+    for (versions, said) in [
+        (
+            &["24.04"][..],
+            "upgraded to another major: npm/tool: 24.04 -> 25.04 in a.sh:1 (26.4 is written in two ways in its registry)",
+        ),
+        (&["24.04", "24.4"], "left: npm/tool: 24.04, 24.4: it has the same version written in two ways"),
+    ] {
+        let versions: Vec<_> = versions.iter().map(|version| ("npm/tool", *version)).collect();
+        let root = script(&versions, "");
+        for _ in 0..8 {
+            let output = registries.sbomer("upgrade", root.path(), &["--dry-run"]);
+            assert_eq!(text(&output.stdout), format!("{said}\n"));
+        }
+    }
+    let root = script(&[("npm/other", "24.04"), ("npm/other", "23.10")], "");
+    let output = registries.sbomer("upgrade", root.path(), &[]);
+    let expected = "left: npm/other: 24.04, 23.10: its places differ, and no source has 24.04 written like that\n";
+    assert_eq!(text(&output.stdout), expected);
+}
+
+#[test]
 fn a_file_that_changes_meanwhile_is_not_written_over() {
     let (root, registries) = runtime();
     let script = root.path().join("tools/setup.sh");
@@ -637,4 +672,23 @@ sources:
     }
     assert!(said.contains("upgraded: other: 26.04 -> 26.10"), "{said}");
     assert_eq!(output.status.code(), Some(0));
+}
+
+#[test]
+fn a_package_is_found_in_a_lockfile_whatever_the_form_of_its_name() {
+    let registries = Registries::new();
+    registries.pypi("acme-tool", &[("1.3.0", Some(9))]);
+    registries.cargo("le/af/leaf", &[("1.3.0", Some(9))]);
+    let cargo_lock = "version = 4\n\n[[package]]\nname = \"Leaf\"\nversion = \"1.2.3\"\n\
+                      source = \"registry+https://github.com/rust-lang/crates.io-index\"\n";
+    for (name, lockfile, text_of_it) in [
+        ("pypi/Acme_Tool", "poetry.lock", "[[package]]\nname = \"Acme_Tool\"\n"),
+        ("pypi/acme-tool", "poetry.lock", "[[package]]\nname = \"acme.tool\"\n"),
+        ("cargo/leaf", "Cargo.lock", cargo_lock),
+    ] {
+        let root = script(&[(name, "1.2.3")], &format!("    - {lockfile}\n"));
+        std::fs::write(root.path().join(lockfile), text_of_it).unwrap();
+        let output = registries.sbomer("upgrade", root.path(), &[]);
+        assert!(text(&output.stdout).starts_with(&format!("left: {name}: ")), "{}", text(&output.stdout));
+    }
 }

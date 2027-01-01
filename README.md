@@ -297,9 +297,10 @@ What is left as it is:
 - The image `ubuntu`: Docker Hub has its versions before they are out and does not mark them, and
   leaving an LTS is for whoever uses it to decide.
 - A number that is a part of something longer (`X.Y.Z-slim` in a compose file), or with a digest, a
-  hash or a commit in its line, which would no longer be true. A Dockerfile's images are read whole,
-  with their variant and their digest. A hash in a line of its own is not seen, unless a `\`
-  joins them.
+  hash or a commit in its line, which would no longer be true. The lines that a `\` joins are one,
+  and a hash in another line is not seen. A Dockerfile's images are read whole, with their variant
+  and their digest.
+- A version written in two ways, `X.04` and `X.4`, in the files or in its registry.
 - Two names, or two references of one, that read the same bytes.
 
 Only the bytes of each version change, and a file that cannot be written leaves all as they were, as
