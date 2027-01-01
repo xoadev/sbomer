@@ -123,15 +123,29 @@ impl Source {
     }
 
     /// What the registry has, but for what its authors took back or mark as a pre-release.
-    pub fn offer(&self, network: &mut Network) -> Result<Offer, String> {
+    pub fn offer(&self, network: &mut Network) -> Result<Offer, Stop> {
         let package = self.package.as_str();
         Ok(Offer::Releases(match self.registry {
             Registry::Npm => npm(package, network)?,
             Registry::Cargo => cargo(package, network)?,
             Registry::PyPi => pypi(package, network)?,
             Registry::GitHub => github(package, network)?,
-            Registry::DockerHub => return Offer::of_image(package, vec!["", "v"], "", network),
+            Registry::DockerHub => return Ok(Offer::of_image(package, vec!["", "v"], "", network)?),
         }))
+    }
+}
+
+/// Why a name does not move.
+pub enum Stop {
+    /// On purpose.
+    Left(String),
+    Failed(String),
+}
+
+/// What a registry or a file says of what is wrong.
+impl From<String> for Stop {
+    fn from(reason: String) -> Self {
+        Stop::Failed(reason)
     }
 }
 
@@ -220,7 +234,7 @@ fn read<Answer: DeserializeOwned>(host: &str, text: &str) -> Result<Answer, Stri
     serde_json::from_str(text).map_err(|_| format!("{host} answered something that sbomer does not understand"))
 }
 
-fn npm(package: &str, network: &mut Network) -> Result<Vec<Release>, String> {
+fn npm(package: &str, network: &mut Network) -> Result<Vec<Release>, Stop> {
     #[derive(Deserialize)]
     struct Version {
         #[serde(default)]
@@ -237,11 +251,12 @@ fn npm(package: &str, network: &mut Network) -> Result<Vec<Release>, String> {
     let document: Document = read(HOST, &network.get(HOST, &package.replace('/', "%2f"), &[])?)?;
     // What is above it is published for whoever asks for it by its tag.
     let latest = document.tags.get("latest").and_then(|latest| Number::parse(latest));
+    let latest = latest.ok_or_else(|| Stop::Left(format!("npm/{package} has no `latest` that is only numbers")))?;
     let releases = document.versions.iter().filter_map(|(version, Version { deprecated })| {
         let number = Number::parse(version)?;
         let is_deprecated = !matches!(deprecated, serde_json::Value::Null | serde_json::Value::Bool(false))
             && deprecated.as_str() != Some("");
-        let is_ahead = latest.as_ref().is_some_and(|latest| number > *latest);
+        let is_ahead = number > latest;
         let published = document.time.get(version).and_then(|time| date(time.as_str()?));
         (!is_deprecated && !is_ahead).then_some(Release { number, published })
     });
@@ -341,7 +356,11 @@ fn tags(repository: &str, network: &mut Network) -> Result<HashSet<String>, Stri
         return Err(format!("{ACCESS} answered something that sbomer does not understand"));
     }
     let header = format!("Authorization: Bearer {token}");
-    let List { tags } = read(HOST, &network.get(HOST, &format!("v2/{repository}/tags/list"), &[&header])?)?;
+    let answer = network.ask(HOST, &format!("v2/{repository}/tags/list"), &[&header])?;
+    if !answer.is_whole().map_err(|reason| format!("{HOST} {reason}"))? {
+        return Err(format!("{HOST} gives a page of {repository}, and not its whole list of tags"));
+    }
+    let List { tags } = read(HOST, &answer.body)?;
     Ok(tags.into_iter().filter(|tag| TAG.is_match(tag)).collect())
 }
 

@@ -7,16 +7,19 @@ use crate::dockerfile::{self, Image};
 use crate::network::Network;
 use crate::number::{Number, Written};
 use crate::package::{self, Packages};
+use crate::pattern::pattern;
 use crate::problem::Problem;
 use crate::reference::{self, Position, Version};
-use crate::registry::{Answer, Offer, Registry, Source};
+use crate::registry::{Answer, Offer, Registry, Source, Stop};
 use crate::{JSON_FORMAT, Outcome, action, lockfile};
 use indexmap::{IndexMap, IndexSet};
+use regex::Regex;
 use serde::Serialize;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use time::OffsetDateTime;
 
 pub struct Options {
@@ -57,19 +60,6 @@ struct Place {
     to: String,
 }
 
-/// Why a name does not move.
-enum Stop {
-    Left(String),
-    Failed(String),
-}
-
-/// What a registry or a file says of what is wrong.
-impl From<String> for Stop {
-    fn from(reason: String) -> Self {
-        Stop::Failed(reason)
-    }
-}
-
 pub fn run(root: &Path, config: &Config, names: &[String], options: &Options) -> Result<Outcome, String> {
     let all: IndexSet<&str> =
         config.references().filter(|reference| is_version(reference)).map(Reference::name).collect();
@@ -108,6 +98,11 @@ fn is_version(reference: &Reference) -> bool {
 
 /// Writes every file, or leaves them all as they were.
 fn write(changed: &[(&Path, &str, String)]) -> Result<(), String> {
+    for (path, original, _) in changed {
+        if !std::fs::read_to_string(path).is_ok_and(|text| text == *original) {
+            return Err(format!("{} has changed meanwhile, so nothing is written: try again", path.display()));
+        }
+    }
     for (index, (path, _, text)) in changed.iter().enumerate() {
         let Err(error) = std::fs::write(path, text) else { continue };
         let mut message = format!("cannot write {}, so nothing is changed: {error}", path.display());
@@ -126,6 +121,8 @@ fn write(changed: &[(&Path, &str, String)]) -> Result<(), String> {
 /// A file that a reference names. Two paths can lead to the same one.
 struct File {
     text: String,
+    /// The one of its names that says what it is.
+    name: String,
     images: Vec<Image>,
 }
 
@@ -142,10 +139,18 @@ struct Repository<'config> {
     lockfiles: Vec<Locked<'config>>,
 }
 
-/// What a lockfile has, by the purls without their version, or its text when sbomer cannot read it.
 struct Locked<'config> {
     file: &'config str,
-    packages: Result<BTreeSet<String>, String>,
+    packages: LockedPackages,
+}
+
+enum LockedPackages {
+    /// By their purls without their version.
+    Known(BTreeSet<String>),
+    /// The text of one that sbomer cannot read.
+    Text(String),
+    /// One that is not even text.
+    Unknown,
 }
 
 impl<'config> Repository<'config> {
@@ -160,16 +165,20 @@ impl<'config> Repository<'config> {
 
     fn reference(&mut self, root: &Path, reference: &'config Reference) -> Result<(PathBuf, Vec<Version>), String> {
         let path = reference::inside(root, &reference.file)?;
+        if let Target::Lockfile = reference.target {
+            let bytes = std::fs::read(&path).map_err(|error| format!("cannot read the file: {error}"))?;
+            self.lockfiles.push(Locked { file: &reference.file, packages: locked_packages(&reference.file, bytes) });
+            return Ok((path, Vec::new()));
+        }
         let text = reference::read_file(root, &reference.file)?;
         let versions = reference::read_in(&text, reference)?;
-        if let Target::Lockfile = reference.target {
-            let mut packages = Packages::default();
-            let read = lockfile::read(&reference.file, &text, &HashMap::new(), &mut packages);
-            let packages = packages.iter().map(|package| without_version(&package.purl).to_owned()).collect();
-            self.lockfiles.push(Locked { file: &reference.file, packages: read.map(|()| packages).map_err(|_| text) });
-        } else {
-            let images = images(&reference.file, &text);
-            self.files.entry(path.clone()).or_insert(File { text, images });
+        // Through a link, only one of its two names may be a Dockerfile's.
+        let linked = root.canonicalize().ok().and_then(|root| path.strip_prefix(root).ok()?.to_str());
+        let names = [Some(reference.file.as_str()), linked].into_iter().flatten();
+        let name = names.into_iter().find(|name| has_images(name));
+        if name.is_some() || !self.files.contains_key(&path) {
+            let name = name.unwrap_or(&reference.file).to_owned();
+            self.files.insert(path.clone(), File { images: images(&name, &text), name, text });
         }
         Ok((path, versions))
     }
@@ -207,23 +216,46 @@ impl<'config> Repository<'config> {
         others.find(overlaps).map(|reading| reading.reference.name())
     }
 
-    /// The lockfile that has the package of a source, or that may have it.
-    fn locks(&self, source: &Source) -> Result<Option<&'config str>, String> {
+    /// Why the package of a source cannot move without a lockfile.
+    fn lock(&self, source: &Source) -> Result<Option<String>, String> {
         if !matches!(source.registry, Registry::Npm | Registry::Cargo | Registry::PyPi) {
             return Ok(None);
         }
         let purl = package::purl(source.registry.kind(), &source.package, None, &[])?;
-        let has_it = |locked: &&Locked| match &locked.packages {
-            Ok(packages) => packages.contains(&purl),
-            Err(text) => text.contains(&source.package),
-        };
-        Ok(self.lockfiles.iter().find(has_it).map(|locked| locked.file))
+        let reason = self.lockfiles.iter().find_map(|Locked { file, packages }| {
+            let may_have_it = match packages {
+                LockedPackages::Known(packages) if packages.contains(&purl) => {
+                    return Some(format!("{source} is also in {file}, which has to move with it"));
+                }
+                LockedPackages::Known(_) => false,
+                LockedPackages::Text(text) => text.contains(&source.package),
+                // Bun's old one, which only has packages of npm.
+                LockedPackages::Unknown => source.registry == Registry::Npm || !file.ends_with("bun.lockb"),
+            };
+            may_have_it.then(|| format!("{source} may be in {file}, which sbomer cannot read"))
+        });
+        Ok(reason)
+    }
+}
+
+fn locked_packages(file: &str, bytes: Vec<u8>) -> LockedPackages {
+    let Ok(text) = String::from_utf8(bytes) else { return LockedPackages::Unknown };
+    let mut packages = Packages::default();
+    match lockfile::read(file, &text, &HashMap::new(), &mut packages) {
+        Ok(()) => {
+            LockedPackages::Known(packages.iter().map(|package| without_version(&package.purl).to_owned()).collect())
+        }
+        Err(_) => LockedPackages::Text(text),
     }
 }
 
 /// An `@` or a `?` in a name is encoded.
 fn without_version(purl: &str) -> &str {
     purl.split(['@', '?']).next().unwrap_or(purl)
+}
+
+fn has_images(file: &str) -> bool {
+    dockerfile::is_dockerfile(file) || action::is_action(file)
 }
 
 fn images(file: &str, text: &str) -> Vec<Image> {
@@ -287,8 +319,41 @@ impl<'read> Spot<'read> {
         if !tags.iter().all(is_whole) {
             return Err(format!("its tag or its digest is not written whole in {name}:{}", position.line));
         }
+        if tags.is_empty()
+            && let Some(beside) = what_it_belongs_to(&file.text, position)
+        {
+            return Err(format!("in {name}:{} {beside}, which would not move with it", position.line));
+        }
         Ok(Spot { file: name, path, position, written, tags })
     }
+}
+
+/// What is beside a number that nothing else reads, and would no longer be true with another one.
+fn what_it_belongs_to(text: &str, position: &Position) -> Option<&'static str> {
+    static LONGER_AFTER: LazyLock<Regex> = LazyLock::new(|| pattern(r"^(?:[\w+@${-]|\.[\dxX*])"));
+    static LONGER_BEFORE: LazyLock<Regex> = LazyLock::new(|| pattern(r"\d\.?$"));
+    static HASH: LazyLock<Regex> = LazyLock::new(|| {
+        pattern(r"(?i)\b(?:md5|sha-?(?:1|224|256|384|512)|[0-9a-f]{40}|[0-9a-f]{64}|[0-9a-f]{128})\b")
+    });
+    if LONGER_AFTER.is_match(&text[position.end..]) || LONGER_BEFORE.is_match(&text[..position.start]) {
+        Some("it is a part of a longer version")
+    } else if HASH.is_match(&with_its_checksum(text, position)) {
+        Some("there is a digest, a hash or a commit in its line")
+    } else {
+        None
+    }
+}
+
+/// The line of a version, with those that a `\` joins to it and that say the hash of what it downloads.
+fn with_its_checksum(text: &str, position: &Position) -> String {
+    let lines: Vec<_> = text.lines().collect();
+    let own = position.line - 1;
+    let says_hash = |line: &&&str| line.contains("--hash") || line.contains("--checksum");
+    let continues = |line: &str| line.trim_end().ends_with('\\');
+    let before = lines[..own].iter().rev().take_while(|line| continues(line)).filter(says_hash);
+    let last = lines[own..].iter().take_while(|line| continues(line)).count();
+    let after = lines[own + 1..].iter().take(last).filter(says_hash);
+    before.chain([&lines[own]]).chain(after).copied().collect::<Vec<_>>().join("\n")
 }
 
 /// A source, and what it has.
@@ -359,7 +424,7 @@ impl Upgrade<'_> {
             let position = spot.position;
             moved.entry(spot.path.to_owned()).or_default().insert(position.start, (position.end, text));
         }
-        verify(repository, name, &spots, &chosen, &moved)?;
+        verify(repository, name, &spots, &chosen, edits, &moved)?;
         *edits = moved;
         Ok(Row {
             to: Some(chosen.number.to_string()),
@@ -406,6 +471,14 @@ fn spots<'read>(repository: &'read Repository, name: &str) -> Result<Vec<Spot<'r
         if spots.iter().any(|spot| spot.path == path && spot.position == position) {
             continue;
         }
+        let bytes = position.start..position.end;
+        if spots.iter().any(|spot| spot.path == path && spot.position.overlaps(&bytes)) {
+            let line = position.line;
+            return Err(Stop::Left(format!(
+                "two of its references read a part of the same, {}:{line}",
+                reference.file
+            )));
+        }
         spots.push(Spot::new(&repository.files[path], &reference.file, path, position).map_err(Stop::Left)?);
     }
     if spots.iter().any(|spot| !spot.written.number.has_form_of(&spots[0].written.number)) {
@@ -442,9 +515,9 @@ fn ask<'read>(
         }
     }
     if let Some(source) = &source
-        && let Some(lockfile) = repository.locks(source)?
+        && let Some(reason) = repository.lock(source)?
     {
-        return Err(Stop::Left(format!("{source} is also in {lockfile}, which has to move with it")));
+        return Err(Stop::Left(reason));
     }
     if let Some(tag) = tags.iter().find(|tag| dockerfile::host(tag.repository).is_some()) {
         return Err(Stop::Left(format!(
@@ -537,12 +610,13 @@ impl Chosen<'_> {
     }
 }
 
-/// Reads the files as they would be left: each reference has the new version, and each image that does not move is the same.
+/// Reads the files as they would be left, after what was `decided` for the names before: each reference has the new version, and each image that does not move is the same.
 fn verify(
     repository: &Repository,
     name: &str,
     spots: &[Spot],
     chosen: &Chosen,
+    decided: &BTreeMap<PathBuf, Edits>,
     edits: &BTreeMap<PathBuf, Edits>,
 ) -> Result<(), Stop> {
     let stop = |file: &str| {
@@ -550,7 +624,11 @@ fn verify(
     };
     for Reading { reference, read } in repository.readings.iter().filter(|reading| reading.reference.name() == name) {
         let Ok((path, versions)) = read else { continue };
-        let File { text, images: before } = &repository.files[path];
+        let File { text, name: file, images: original } = &repository.files[path];
+        let before = match decided.get(path) {
+            Some(decided) => &images(file, &edited(text, decided)),
+            None => original,
+        };
         let text = edited(text, &edits[path]);
         let after = reference::read_in(&text, reference).map_err(|_| stop(&reference.file))?;
         let count = |versions: &[Version]| versions.iter().map(|version| version.positions.len()).sum::<usize>();
@@ -560,17 +638,17 @@ fn verify(
         if count(&after) != count(versions) || !after.iter().all(has_number) {
             return Err(stop(&reference.file));
         }
-        let after = images(&reference.file, &text);
+        let after = images(file, &text);
         let in_place =
             |image: &Image| spots.iter().any(|spot| spot.path == path && spot.position.overlaps(&image.bytes));
-        let is_right = |(before, after): (&Image, &Image)| {
-            let version = match Tag::parse(before) {
-                Some(tag) if in_place(before) => chosen.version_of(&tag),
+        let is_right = |((original, before), after): ((&Image, &Image), &Image)| {
+            let version = match Tag::parse(original) {
+                Some(tag) if in_place(original) => chosen.version_of(&tag),
                 _ => before.version.clone(),
             };
             (&before.name, &version) == (&after.name, &after.version)
         };
-        if before.len() != after.len() || !before.iter().zip(&after).all(is_right) {
+        if before.len() != after.len() || !original.iter().zip(before).zip(&after).all(is_right) {
             return Err(stop(&reference.file));
         }
     }

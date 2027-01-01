@@ -2,14 +2,15 @@
 
 use crate::pattern::pattern;
 use regex::Regex;
+use std::cmp::Ordering;
 use std::fmt;
 use std::sync::LazyLock;
 
 static NUMBER: LazyLock<Regex> = LazyLock::new(|| pattern(r"^[0-9]+(?:\.[0-9]+)*$"));
 static WRITTEN: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?s)^(v?)([0-9]+(?:\.[0-9]+)*)(.*)$"));
 
-/// In order, by its parts.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+/// Compared by its parts: `1.04` is `1.4`.
+#[derive(Clone, Debug)]
 pub struct Number {
     parts: Vec<u64>,
     text: String,
@@ -39,6 +40,26 @@ impl Number {
         self.parts.get(..=first) != current.parts.get(..=first)
     }
 }
+
+impl Ord for Number {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.parts.cmp(&other.parts)
+    }
+}
+
+impl PartialOrd for Number {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Number {
+    fn eq(&self, other: &Self) -> bool {
+        self.parts == other.parts
+    }
+}
+
+impl Eq for Number {}
 
 impl fmt::Display for Number {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {

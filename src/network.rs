@@ -2,15 +2,17 @@
 
 use crate::address;
 use std::collections::HashMap;
-use std::io::ErrorKind;
-use std::process::Command;
+use std::io::{ErrorKind, Read};
+use std::process::{Command, Stdio};
 
 const MOST_REDIRECTS: usize = 3;
+/// Once decompressed: `curl` has a limit of its own, of what it downloads.
+const LONGEST_ANSWER: u64 = 64 << 20;
 /// Between the body and what `curl` says of the answer, which has no line break.
-const AFTER_BODY: &str = "\n%{http_code} %{redirect_url}";
+const AFTER_BODY: &str = "\n%{http_code} %{redirect_url} %header{link}";
 
 /// With `-q` first, which leaves out the configuration of whoever runs it, and with no redirect followed.
-const OPTIONS: [&str; 13] = [
+const OPTIONS: [&str; 11] = [
     "-q",
     "--silent",
     "--show-error",
@@ -21,15 +23,20 @@ const OPTIONS: [&str; 13] = [
     "10",
     "--max-time",
     "60",
-    "--max-filesize",
-    "67108864",
     "--compressed",
 ];
 
 /// What is asked for twice is only fetched once.
 #[derive(Default)]
 pub struct Network {
-    answers: HashMap<String, Result<String, String>>,
+    answers: HashMap<String, Result<Answer, String>>,
+}
+
+#[derive(Clone)]
+pub struct Answer {
+    pub body: String,
+    /// What says that there are more pages, as the registry writes it.
+    link: String,
 }
 
 impl Network {
@@ -44,8 +51,13 @@ impl Network {
         }
     }
 
-    /// What a host of sbomer's own answers. What is in `path` from outside has been checked before.
+    /// The body of `ask`.
     pub fn get(&mut self, host: &'static str, path: &str, headers: &[&str]) -> Result<String, String> {
+        self.ask(host, path, headers).map(|answer| answer.body)
+    }
+
+    /// What a host of sbomer's own answers. What is in `path` from outside has been checked before.
+    pub fn ask(&mut self, host: &'static str, path: &str, headers: &[&str]) -> Result<Answer, String> {
         let address = format!("https://{host}/{path}");
         if let Some(answer) = self.answers.get(&address) {
             return answer.clone();
@@ -56,14 +68,26 @@ impl Network {
     }
 }
 
-fn follow(host: &str, address: &str, headers: &[&str]) -> Result<String, String> {
+impl Answer {
+    /// Whether it is all there is. A `curl` older than 7.84 cannot tell, and writes what it was asked for.
+    pub fn is_whole(&self) -> Result<bool, String> {
+        if self.link.starts_with("%header") {
+            return Err("needs curl 7.84 or later, which says whether its answer is whole".to_owned());
+        }
+        Ok(!self.link.contains("next"))
+    }
+}
+
+fn follow(host: &str, address: &str, headers: &[&str]) -> Result<Answer, String> {
     let mut address = address.to_owned();
     for _ in 0..=MOST_REDIRECTS {
-        let answer = ask(&address, headers)?;
+        let answer = run(&address, headers)?;
         let (body, status) = answer.rsplit_once('\n').ok_or("gave no answer")?;
-        let (code, redirect) = status.split_once(' ').unwrap_or((status, ""));
+        let mut status = status.splitn(3, ' ');
+        let mut next = || status.next().unwrap_or_default();
+        let (code, redirect, link) = (next(), next(), next());
         match code {
-            "200" => return Ok(body.to_owned()),
+            "200" => return Ok(Answer { body: body.to_owned(), link: link.to_owned() }),
             "301" | "302" | "307" | "308" => address = redirected(host, redirect)?,
             "404" => return Err("does not have it".to_owned()),
             "403" | "429" => {
@@ -84,19 +108,30 @@ fn redirected(host: &str, redirect: &str) -> Result<String, String> {
     }
 }
 
-fn ask(address: &str, headers: &[&str]) -> Result<String, String> {
+fn run(address: &str, headers: &[&str]) -> Result<String, String> {
     let mut curl = Command::new("curl");
     curl.args(OPTIONS).args(["--user-agent", "sbomer (https://github.com/xoadev/sbomer)", "--write-out", AFTER_BODY]);
     for header in headers {
         curl.args(["--header", header]);
     }
-    let output = curl.args(["--url", address]).output().map_err(|error| format!("cannot be asked: {error}"))?;
+    curl.args(["--url", address]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let cannot = |error| format!("cannot be asked: {error}");
+    let mut curl = curl.spawn().map_err(cannot)?;
+    let mut answer = Vec::new();
+    let stdout = curl.stdout.take().expect("its output is piped");
+    // What is left unread ends with the pipe, which closes here.
+    let read = stdout.take(LONGEST_ANSWER + 1).read_to_end(&mut answer);
+    let output = curl.wait_with_output().map_err(cannot)?;
+    read.map_err(cannot)?;
+    if answer.len() as u64 > LONGEST_ANSWER {
+        return Err("answers too much".to_owned());
+    }
     if !output.status.success() {
         let said = String::from_utf8_lossy(&output.stderr);
         let reason = said.lines().next().unwrap_or("curl failed").to_owned();
         return Err(format!("does not answer: {}", address::message(reason)));
     }
-    String::from_utf8(output.stdout).map_err(|_| "answered something that is not text".to_owned())
+    String::from_utf8(answer).map_err(|_| "answered something that is not text".to_owned())
 }
 
 #[cfg(test)]

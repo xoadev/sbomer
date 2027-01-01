@@ -17,9 +17,11 @@ use time::{Duration, OffsetDateTime};
 /// A version, and how many days ago it was published, if its registry says it.
 pub type Release<'text> = (&'text str, Option<i64>);
 
+/// By address, each with the line of its status, and its headers, and its body.
+type Answers = HashMap<String, (String, Vec<u8>)>;
+
 pub struct Registries {
-    /// Each with the line of its status, and its headers, and its body.
-    answers: Arc<Mutex<HashMap<String, (String, String)>>>,
+    answers: Arc<Mutex<Answers>>,
     asked: Arc<Mutex<Vec<String>>>,
     bin: TempDir,
 }
@@ -50,12 +52,19 @@ impl Registries {
         registries
     }
 
-    pub fn answers(&self, address: &str, status: &str, body: &str) {
-        self.answers.lock().unwrap().insert(address.to_owned(), (status.to_owned(), body.to_owned()));
+    pub fn answers(&self, address: &str, status: &str, body: impl Into<Vec<u8>>) {
+        self.answers.lock().unwrap().insert(address.to_owned(), (status.to_owned(), body.into()));
+    }
+
+    /// Runs a command of the shell each time that a registry is asked.
+    pub fn when_asked(&self, command: &str) {
+        let curl = self.bin.path().join("curl");
+        let script = std::fs::read_to_string(&curl).unwrap();
+        std::fs::write(&curl, script.replacen('\n', &format!("\n{command}\n"), 1)).unwrap();
     }
 
     fn has(&self, address: &str, body: &Value) {
-        self.answers(address, "200 OK", &body.to_string());
+        self.answers(address, "200 OK", body.to_string());
     }
 
     pub fn npm(&self, package: &str, latest: &str, releases: &[Release]) {
@@ -70,7 +79,7 @@ impl Registries {
         let line = |(version, days): &Release| {
             format!("{}\n", json!({ "vers": version, "yanked": false, "pubtime": date(*days) }))
         };
-        self.answers(&format!("index.crates.io/{place}"), "200 OK", &releases.iter().map(line).collect::<String>());
+        self.answers(&format!("index.crates.io/{place}"), "200 OK", releases.iter().map(line).collect::<String>());
     }
 
     pub fn pypi(&self, package: &str, releases: &[Release]) {
@@ -114,7 +123,7 @@ impl Registries {
     }
 }
 
-fn answer(mut stream: TcpStream, answers: &Mutex<HashMap<String, (String, String)>>, asked: &Mutex<Vec<String>>) {
+fn answer(mut stream: TcpStream, answers: &Mutex<Answers>, asked: &Mutex<Vec<String>>) {
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut request = String::new();
     reader.read_line(&mut request).unwrap();
@@ -125,9 +134,11 @@ fn answer(mut stream: TcpStream, answers: &Mutex<HashMap<String, (String, String
     let address = request.split(' ').nth(1).unwrap().trim_start_matches('/').to_owned();
     let answer = answers.lock().unwrap().get(&address).cloned();
     asked.lock().unwrap().push(address);
-    let (status, body) = answer.unwrap_or_else(|| ("404 Not Found".to_owned(), String::new()));
+    let (status, body) = answer.unwrap_or_else(|| ("404 Not Found".to_owned(), Vec::new()));
     let length = body.len();
-    write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}").unwrap();
+    write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n").unwrap();
+    // Nobody listens any more when it is too long.
+    let _ = stream.write_all(&body);
 }
 
 fn date(days: Option<i64>) -> Option<String> {

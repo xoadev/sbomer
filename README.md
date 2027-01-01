@@ -288,13 +288,21 @@ A major, which is another first number that is not zero, is marked as such, and 
 in the current one. An image with a digest gets the one of its new tag, and a tag that does not move
 keeps its own.
 
-What is left as it is: a name with an exception, even an expired one; a range, `latest` or a commit;
-a package that a declared lockfile has too, or may have; an image of another registry, since they do
-not date their tags; and two names written in the same place.
+What is left as it is:
 
-Only the bytes of each version change, and a file that cannot be written leaves all as they were.
-GitHub answers a limited number of questions an hour to each address, one per name: when it refuses,
-the name fails and can be tried later.
+- A name with an exception, even an expired one, and a range, `latest` or a commit.
+- A package that a declared lockfile has too, or may have when sbomer cannot read it.
+- A package of npm whose `latest` is not a plain number.
+- An image of another registry, since they do not date their tags.
+- A number that is a part of something longer (`X.Y.Z-slim` in a compose file), or with a digest, a
+  hash or a commit in its line, which would no longer be true. A Dockerfile's images are read whole,
+  with their variant and their digest. A hash in a line of its own is not seen, unless a `\`
+  joins them.
+- Two names, or two references of one, that read the same bytes.
+
+Only the bytes of each version change, and a file that cannot be written leaves all as they were, as
+does one that changes while the registries are asked. GitHub answers a limited number of questions
+an hour to each address, one per name: when it refuses, the name fails and can be tried later.
 
 ### Options
 
