@@ -170,7 +170,7 @@ fn excluded(job: &Job, own: Option<&Value>) -> Result<Vec<String>, Stop> {
             }
         }
     }
-    for (name, here) in job.before {
+    for (name, here) in &job.before.versions {
         if job.now && job.names.contains(name) {
             whole.insert(name.clone());
         } else {

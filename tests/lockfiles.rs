@@ -553,3 +553,41 @@ fn a_member_that_is_not_found_does_not_take_its_packages_out_of_the_lockfile() {
         assert_eq!(after[1], before[1]);
     }
 }
+
+/// The list of versions says nothing of who gets each one: one appears between those that there were.
+#[test]
+fn versions_that_appear_or_go_are_not_a_step_back() {
+    let bring = [(("1.0.0", Some(99)), &[][..]), (("1.1.0", Some(20)), &[("leaf", "1.1.0")])];
+    let leaf = ["1.0.0", "1.1.0", "1.2.0", "1.3.0", "2.0.0"].map(|version| ((version, Some(20)), &[][..]));
+    let asks = [(("1.0.0", Some(99)), &[("leaf", "^1.0.0")][..]), (("1.0.1", Some(20)), &[("leaf", "^2.0.0")])];
+    let (old, new) = (Registries::new(), Registries::new());
+    for (registries, count, leaves) in [(&old, 1, 3), (&new, 2, 5)] {
+        registries.npm_package("bring", &bring[..count]);
+        registries.npm_package("asks", &asks[..count]);
+        registries.npm_package("leaf", &leaf[..leaves]);
+        registries.npm_package("other", &asks[..1]);
+    }
+    let manifest = r#"{"dependencies": {"bring": "^1.0.0", "asks": "^1.0.0", "other": "1.0.0"}}"#;
+    let root = workspace(&[(".", manifest)], "packages: [.]\n", &old);
+    let output = new.sbomer("upgrade", root.path(), &["--no-major"]);
+    let said = text(&output.stdout);
+    let line = "  upgraded to another major: npm/leaf: 1.2.0 -> 1.1.0, 1.3.0, 2.0.0\n";
+    assert!(said.contains(line), "{said}");
+    assert!(said.contains("  upgraded: npm/asks: 1.0.0 -> 1.0.1 (direct)\n"), "{said}");
+}
+
+#[test]
+fn only_the_version_that_the_repository_asks_for_is_direct() {
+    let asks = [(("1.0.0", Some(99)), &[("leaf", "^1.0.0")][..])];
+    let leaf = ["1.0.0", "1.3.0", "2.0.0"].map(|version| ((version, Some(20)), &[][..]));
+    let (old, new) = (Registries::new(), Registries::new());
+    for registries in [&old, &new] {
+        registries.npm_package("asks", &asks);
+    }
+    old.npm_package("leaf", &[leaf[0], leaf[2]]);
+    new.npm_package("leaf", &leaf);
+    let manifest = r#"{"dependencies": {"leaf": "2.0.0", "asks": "1.0.0"}}"#;
+    let root = workspace(&[(".", manifest)], "packages: [.]\n", &old);
+    let output = new.sbomer("upgrade", root.path(), &[]);
+    assert!(text(&output.stdout).contains("  upgraded: npm/leaf: 1.0.0 -> 1.3.0\n"), "{}", text(&output.stdout));
+}

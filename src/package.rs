@@ -130,6 +130,8 @@ impl Package {
 #[derive(Debug, Default)]
 pub struct Packages {
     by_purl: BTreeMap<String, Package>,
+    /// What each package of the repository asks for itself, by its purls, when it is not one of these packages.
+    pub asked: BTreeMap<String, BTreeSet<String>>,
     /// The component asks for something that no file describes.
     pub direct_is_partial: bool,
     /// What somebody has to know of how it was read.
@@ -166,6 +168,7 @@ impl Packages {
     pub fn merge(&mut self, other: Packages) -> Result<(), String> {
         self.direct_is_partial |= other.direct_is_partial;
         self.warnings.extend(other.warnings);
+        self.asked.extend(other.asked);
         other.by_purl.into_values().try_for_each(|package| self.add(package))
     }
 

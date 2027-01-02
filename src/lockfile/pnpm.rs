@@ -93,6 +93,10 @@ impl Lockfile {
             }
             packages.add(package)?;
         }
+        for (importer, asked) in self.asked_by_each()? {
+            let purls = asked.into_iter().map(|key| Ok(self.package(key)?.purl)).collect::<Result<_, String>>()?;
+            packages.asked.insert(importer.to_owned(), purls);
+        }
         packages.direct_is_partial |= self.links_out();
         Ok(())
     }
@@ -122,6 +126,16 @@ impl Lockfile {
             }
         }
         Ok((shipped, development))
+    }
+
+    /// What each importer asks for, whatever it is for.
+    fn asked_by_each(&self) -> Result<Vec<(&str, Vec<&str>)>, String> {
+        let importers = self.importers.iter().map(|(directory, importer)| {
+            let asked = [&importer.dependencies, &importer.optional_dependencies, &importer.dev_dependencies];
+            let asked = asked.into_iter().flatten().map(|(name, asked)| (name, &asked.version));
+            Ok((directory.as_str(), self.keys(asked)?))
+        });
+        importers.collect()
     }
 
     fn needs(&self, snapshot: &Snapshot) -> Result<Vec<&str>, String> {

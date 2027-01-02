@@ -321,8 +321,10 @@ version to be a week old without losing what is there. Any other lockfile is lef
 - **What is there and is not a week old yet stays**, and does not stop the others.
 - **A package that `sbomer.yaml` names too** does not move, neither in one place nor in the other.
 
-Each package that moves has its line, and the others are counted. With `--json`, they are in
-`lockfiles`. A package is named by its type and its name, and then it says why it does not move:
+Each package that moves has its line, and the others are counted. One that goes to a major that the
+lockfile did not have is marked, and `--no-major` does not stop it: who asks for it decides. With
+`--json`, they are in `lockfiles`. A package is named by its type and its name, and then it says why
+it does not move:
 
 ```sh
 sbomer upgrade npm/leaflet

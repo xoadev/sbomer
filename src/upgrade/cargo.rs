@@ -55,7 +55,7 @@ pub fn update(job: &Job) -> Result<Updated, Stop> {
         }
         let text = copy.read(job.file)?;
         // Cargo goes back to an older version when the one that there is has not waited enough.
-        let lowered = lowered(job.before, &read(job.file, &text)?.versions);
+        let lowered = lowered(job.before, &read(job.file, &text)?);
         if lowered.is_empty() {
             break;
         }
@@ -166,7 +166,7 @@ fn specs(job: &Job, kept: &BTreeSet<String>) -> Vec<String> {
     if job.names.is_empty() && job.held.is_empty() && kept.is_empty() {
         return Vec::new();
     }
-    let wanted = job.before.iter().filter(|(name, _)| job.wants(name) && !kept.contains(*name));
+    let wanted = job.before.versions.iter().filter(|(name, _)| job.wants(name) && !kept.contains(*name));
     wanted
         .flat_map(|(name, versions)| versions.numbers.iter().map(move |version| format!("{name}@{version}")))
         .collect()
