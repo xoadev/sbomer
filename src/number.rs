@@ -24,6 +24,11 @@ impl Number {
         Some(Number { parts, text: text.to_owned() })
     }
 
+    /// The one of a version that can say, after a `+`, what it was built with. Its registry has one of each number.
+    pub fn without_build(version: &str) -> Option<Self> {
+        Number::parse(version.split_once('+').map_or(version, |(number, _)| number))
+    }
+
     pub fn as_str(&self) -> &str {
         &self.text
     }

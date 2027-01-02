@@ -3,6 +3,7 @@
 
 mod back;
 mod cargo;
+mod exact;
 mod lockfile;
 mod pnpm;
 
@@ -22,6 +23,7 @@ use indexmap::{IndexMap, IndexSet};
 use regex::Regex;
 use serde::Serialize;
 use serde_json::json;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -90,8 +92,14 @@ pub fn run(root: &Path, config: &Config, names: &[String], options: &Options) ->
         }
     }
     let wait = if options.now { Wait::none() } else { Wait::a_week() };
-    let mut upgrade =
-        Upgrade { network: Network::new()?, wait, no_major: options.no_major, repository, edits: BTreeMap::new() };
+    let mut upgrade = Upgrade {
+        network: Network::new()?,
+        wait,
+        no_major: options.no_major,
+        repository,
+        edits: BTreeMap::new(),
+        originals: RefCell::default(),
+    };
     let mut rows = Vec::new();
     for name in all.into_iter().filter(|name| names.is_empty() || names.iter().any(|wanted| wanted == name)) {
         rows.push(upgrade.row(name));
@@ -100,9 +108,7 @@ pub fn run(root: &Path, config: &Config, names: &[String], options: &Options) ->
     let mut network = std::mem::take(&mut upgrade.network);
     let (lockfiles, new) = upgrade.lockfiles(&mut network, root, names);
     if !options.dry_run {
-        let mut changed = upgrade.changed();
-        changed.extend(new);
-        write(&changed)?;
+        write(&upgrade.changed(root, new)?)?;
     }
     let stdout = if options.json {
         let document = json!({ "format": JSON_FORMAT, "names": rows, "lockfiles": lockfiles });
@@ -122,18 +128,24 @@ fn is_version(reference: &Reference) -> bool {
     matches!(reference.target, Target::Version { .. })
 }
 
+struct Changed {
+    path: PathBuf,
+    original: String,
+    new: String,
+}
+
 /// Writes every file, or leaves them all as they were.
-fn write(changed: &[(&Path, &str, String)]) -> Result<(), String> {
-    for (path, original, _) in changed {
+fn write(changed: &[Changed]) -> Result<(), String> {
+    for Changed { path, original, .. } in changed {
         if !std::fs::read_to_string(path).is_ok_and(|text| text == *original) {
             return Err(format!("{} has changed meanwhile, so nothing is written: try again", path.display()));
         }
     }
-    for (index, (path, _, text)) in changed.iter().enumerate() {
-        let Err(error) = std::fs::write(path, text) else { continue };
+    for (index, Changed { path, new, .. }) in changed.iter().enumerate() {
+        let Err(error) = std::fs::write(path, new) else { continue };
         let mut message = format!("cannot write {}, so nothing is changed: {error}", path.display());
         // The one that failed can be half written.
-        for (path, original, _) in &changed[..=index] {
+        for Changed { path, original, .. } in &changed[..=index] {
             let is_whole = || std::fs::read_to_string(path).is_ok_and(|text| text == *original);
             if std::fs::write(path, original).is_err() && !is_whole() {
                 message += &format!("; {} could not be put back: git has it", path.display());
@@ -241,6 +253,12 @@ impl<'config> Repository<'config> {
             Some(Row::new(reference.name(), Status::Failed, Vec::new(), Some(reason)))
         });
         broken.collect()
+    }
+
+    /// The text of a lockfile.
+    fn lockfile(&self, path: &Path) -> Option<String> {
+        let locked = self.lockfiles.iter().find(|locked| locked.path == path)?;
+        if let LockedPackages::Known { text, .. } = &locked.packages { Some(text.clone()) } else { None }
     }
 
     /// Each place of a name, or what is wrong with the first one that is broken.
@@ -457,6 +475,8 @@ struct Upgrade<'config> {
     repository: Repository<'config>,
     /// What has been decided for each file.
     edits: BTreeMap<PathBuf, Edits>,
+    /// The manifests of the lockfiles, as they were.
+    originals: RefCell<HashMap<String, String>>,
 }
 
 impl Upgrade<'_> {
@@ -474,7 +494,7 @@ impl Upgrade<'_> {
     }
 
     fn upgrade(&mut self, name: &str) -> Result<Row, Stop> {
-        let Upgrade { network, wait, no_major, repository, edits } = self;
+        let Upgrade { network, wait, no_major, repository, edits, .. } = self;
         let spots = spots(repository, name)?;
         let current: BTreeSet<&Number> = spots.iter().map(|spot| &spot.written.number).collect();
         let asked = ask(repository, name, &spots, network)?;
@@ -509,16 +529,17 @@ impl Upgrade<'_> {
     }
 
     /// What happens to each lockfile, and the new text of those that change.
-    fn lockfiles<'upgrade>(
-        &'upgrade self,
+    fn lockfiles(
+        &self,
         network: &mut Network,
         root: &Path,
         names: &[String],
-    ) -> (Vec<LockfileRow>, Vec<(&'upgrade Path, &'upgrade str, String)>) {
-        let changed = self.changed_files();
+    ) -> (Vec<LockfileRow>, HashMap<String, String>) {
+        let mut changed = self.changed_files();
+        let mut new = HashMap::new();
         let held = self.repository.held();
-        let Upgrade { wait, repository, .. } = self;
-        let (mut rows, mut new) = (Vec::new(), Vec::new());
+        let Upgrade { wait, no_major, repository, .. } = self;
+        let mut rows = Vec::new();
         for locked in repository
             .lockfiles
             .iter()
@@ -550,11 +571,15 @@ impl Upgrade<'_> {
                 names: &packages(&mut names.iter()),
                 held: &packages(&mut held.iter()),
                 now: wait.is_none(),
+                no_major: *no_major,
                 changed: &changed,
+                originals: &self.originals,
             };
-            let (row, text_of_it) = lockfile::upgrade(&job, *wait, network);
+            let (row, own) = lockfile::upgrade(&job, *wait, network);
             rows.push(row);
-            new.extend(text_of_it.map(|new| (locked.path.as_path(), text.as_str(), new)));
+            // Two lockfiles can share a manifest.
+            changed.extend(own.clone());
+            new.extend(own);
         }
         (rows, new)
     }
@@ -569,13 +594,27 @@ impl Upgrade<'_> {
         readings.collect()
     }
 
-    /// Each file that changes, as it is and as it has to be.
-    fn changed(&self) -> Vec<(&Path, &str, String)> {
-        let files = self.edits.iter().map(|(path, edits)| {
-            let original = self.repository.files[path].text.as_str();
-            (path.as_path(), original, edited(original, edits))
+    /// Each file that changes, as it is and as it has to be. What a lockfile does to its manifests goes after what the
+    /// names do, which it has already.
+    fn changed(&self, root: &Path, by_lockfiles: HashMap<String, String>) -> Result<Vec<Changed>, String> {
+        let by_names = self.edits.iter().map(|(path, edits)| {
+            let original = self.repository.files[path].text.clone();
+            (path.clone(), (edited(&original, edits), original))
         });
-        files.filter(|(_, original, text)| original != text).collect()
+        let mut changed: BTreeMap<PathBuf, (String, String)> = by_names.collect();
+        for (file, text) in by_lockfiles {
+            let path = reference::inside(root, &file)?;
+            let original = match changed.remove(&path) {
+                Some((_, original)) => original,
+                None => {
+                    let read = self.originals.borrow().get(&file).cloned();
+                    read.or_else(|| self.repository.lockfile(&path)).expect("what changes has been read")
+                }
+            };
+            changed.insert(path, (text, original));
+        }
+        let changed = changed.into_iter().map(|(path, (new, original))| Changed { path, original, new });
+        Ok(changed.filter(|changed| changed.original != changed.new).collect())
     }
 }
 

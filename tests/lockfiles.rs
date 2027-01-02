@@ -23,10 +23,10 @@ const MANIFEST: &str = "[package]\nname = \"api\"\nversion = \"0.1.0\"\nedition 
                         [dependencies]\nmiddle = \"=1.0.0\"\nranged = \"1.0.0\"\n";
 
 /// The versions of `middle`, `leaf` and `ranged`, which are the same in both registries. `middle` asks for a range of
-/// `leaf`, and only an exact version of it is asked for.
+/// `leaf`, and is asked for with an exact version.
 fn registries(newer: bool) -> Registries {
     let registries = Registries::new();
-    let middle = [(("1.0.0", Some(99)), &[("leaf", "^1.0.0")][..]), (("1.1.0", Some(50)), &[("leaf", "^2.0.0")])];
+    let middle = [(("1.0.0", Some(99)), &[("leaf", "^1.0.0")][..])];
     let leaf = [
         (("1.0.0", Some(99)), &[][..]),
         (("1.2.0", Some(9)), &[]),
@@ -37,7 +37,7 @@ fn registries(newer: bool) -> Registries {
     let new = [(("1.0.0", Some(99)), &[][..])];
     let first = |count: usize| if newer { count } else { 1 };
     for (name, releases) in
-        [("middle", &middle[..first(2)]), ("leaf", &leaf[..first(4)]), ("ranged", &ranged[..first(2)]), ("new", &new)]
+        [("middle", &middle[..]), ("leaf", &leaf[..first(4)]), ("ranged", &ranged[..first(2)]), ("new", &new)]
     {
         registries.npm_package(name, releases);
         registries.crates_io(name, releases);
@@ -149,13 +149,12 @@ fn without_the_wait_only_what_is_named_moves_and_its_age_is_said() {
 #[test]
 fn a_package_that_is_named_and_does_not_move_says_why() {
     let (root, registries) = (project(&[]), registries(true));
-    let output = registries.sbomer("upgrade", root.path(), &["npm/middle", "cargo/middle"]);
+    registries.sbomer("upgrade", root.path(), &[]);
+    let output = registries.sbomer("upgrade", root.path(), &["npm/leaf", "cargo/leaf", "cargo/new"]);
     for kind in ["npm", "cargo"] {
-        let line = format!("  left: {kind}/middle: 1.0.0: 1.1.0 is out, and not in what is asked for by ");
+        let line = format!("  left: {kind}/leaf: 1.2.0: 2.0.0 is out, and not in what is asked for by middle\n");
         assert!(text(&output.stdout).contains(&line), "{}", text(&output.stdout));
     }
-    registries.sbomer("upgrade", root.path(), &[]);
-    let output = registries.sbomer("upgrade", root.path(), &["cargo/new"]);
     assert!(text(&output.stdout).contains("  up to date: cargo/new: 1.0.0"), "{}", text(&output.stdout));
     let output = registries.sbomer("upgrade", root.path(), &["npm/nothing"]);
     assert!(text(&output.stderr).contains("no version named `npm/nothing`"), "{}", text(&output.stderr));
@@ -784,4 +783,251 @@ fn a_version_that_goes_away_with_who_asked_for_it_moves() {
     let said = text(&output.stdout);
     assert!(said.starts_with("upgraded: pnpm-lock.yaml: ") && !said.contains("goes back"), "{said}");
     assert!(said.contains("upgraded to another major: npm/leaf: 8.1.4 -> 9.3.0\n"), "{said}");
+}
+
+type Releases<'text> = &'text [common::registries::Package<'text>];
+
+/// The registries with some packages, and those with only the first version of each, of when the lockfiles were made.
+fn both_registries(packages: &[(&str, Releases)]) -> [Registries; 2] {
+    [1, usize::MAX].map(|count| {
+        let registries = Registries::new();
+        for (name, releases) in packages {
+            let releases = &releases[..releases.len().min(count)];
+            registries.npm_package(name, releases);
+            registries.crates_io(name, releases);
+        }
+        registries
+    })
+}
+
+/// A project of Cargo whose lockfile is made with `old`.
+fn crates(manifests: &[(&str, &str)], old: &Registries) -> TempDir {
+    let mut files = vec![
+        ("sbomer.yaml", "components:\n  api:\n    - Cargo.lock\n"),
+        ("rust-toolchain.toml", TOOLCHAIN),
+        ("src/lib.rs", ""),
+    ];
+    files.extend(manifests);
+    let root = repository(&files);
+    let made = old.run(root.path(), "cargo", &["generate-lockfile"]);
+    assert!(made.status.success(), "{}", text(&made.stderr));
+    track(root.path());
+    root
+}
+
+fn read(root: &TempDir, file: &str) -> String {
+    std::fs::read_to_string(root.path().join(file)).unwrap()
+}
+
+/// Whether the pnpm of this machine can say which peers do not fit.
+fn checks_peers(registries: &Registries) -> bool {
+    let version = registries.run(Path::new("/"), "pnpm", &["--version"]);
+    text(&version.stdout).split('.').next().unwrap().parse::<u32>().unwrap() >= 11
+}
+
+const SOLID: Releases = &[
+    (("1.0.0", Some(99)), &[]),
+    (("1.5.0", Some(50)), &[("leaf", "^1.0.0")]),
+    (("1.6.0", Some(2)), &[]),
+    (("2.0.0", Some(30)), &[]),
+];
+const LEAF: Releases = &[(("1.0.0", Some(99)), &[])];
+
+const ROOT_MANIFEST: &str = "{\n\t\"private\": true,\n\t\"dependencies\": {\"solid\":   \"1.0.0\", \"leaf\": \"1.0.0\"},\n\t\
+                             \"devDependencies\": { \"other-name\": \"npm:solid@1.0.0\" }\n}";
+
+#[test]
+fn an_exact_version_moves_in_every_manifest_of_npm_at_once() {
+    let [old, new] = both_registries(&[("solid", SOLID), ("leaf", LEAF)]);
+    let catalog = "packages: [one] # solid: 1.0.0\ncatalog:\n  solid: '1.0.0' # why\n";
+    let one = r#"{"name": "one", "dependencies": {"solid": "catalog:"}}"#;
+    let root = workspace(&[(".", ROOT_MANIFEST), ("one", one)], catalog, &old);
+    let dry = new.sbomer("upgrade", root.path(), &["--no-major", "--dry-run"]);
+    assert_eq!(read(&root, "package.json"), ROOT_MANIFEST);
+    let output = new.sbomer("upgrade", root.path(), &["--no-major"]);
+    let expected = "upgraded: pnpm-lock.yaml: 1 package stays as it is\n  upgraded: npm/solid: 1.0.0 -> 1.5.0 (direct) in \
+                    package.json:3, package.json:4, pnpm-workspace.yaml:3: 2.0.0 is another major version\n";
+    assert_eq!(text(&output.stdout), expected, "{}", text(&output.stderr));
+    assert_eq!(dry.stdout, output.stdout);
+    let moved =
+        ROOT_MANIFEST.replace("\"solid\":   \"1.0.0\"", "\"solid\":   \"1.5.0\"").replace("solid@1.0.0", "solid@1.5.0");
+    assert_eq!(read(&root, "package.json"), moved);
+    assert_eq!(read(&root, "pnpm-workspace.yaml"), catalog.replace("'1.0.0'", "'1.5.0'"));
+    let frozen = ["install", "--frozen-lockfile", "--lockfile-only", "--config.minimumReleaseAge=0"];
+    assert!(new.run(root.path(), "pnpm", &frozen).status.success());
+
+    let output = new.sbomer("upgrade", root.path(), &["--json", "npm/solid"]);
+    let solid = &rows(&output)[0]["packages"][0];
+    if checks_peers(&new) {
+        assert_eq!((&solid["major"], &solid["to"][0]), (&Value::Bool(true), &Value::from("2.0.0")), "{solid}");
+        assert_eq!(solid["places"][0]["file"], "package.json");
+        assert!(read(&root, "package.json").contains("npm:solid@2.0.0"));
+        assert!(new.run(root.path(), "pnpm", &frozen).status.success());
+    } else {
+        assert_eq!(solid["status"], "left");
+        assert!(solid["reason"].as_str().unwrap().contains("that needs pnpm 11"), "{solid}");
+    }
+}
+
+#[test]
+fn an_exact_version_moves_in_every_manifest_of_cargo_at_once() {
+    let [old, new] = both_registries(&[("solid", SOLID), ("leaf", LEAF)]);
+    let manifest = "[package]\nname = \"api\"\nversion = \"1.0.0\"\n\n[workspace]\nmembers = [\"one\"]\n\n\
+                    [workspace.dependencies]\nsolid = { version = \"=1.0.0\" } # =1.0.0\n\n[dependencies]\n\
+                    renamed = { package = \"solid\", version = '= 1.0.0' }\nleaf = \"1.0.0\"\n\n\
+                    [target.'cfg(unix)'.dev-dependencies.solid]\nversion = \"=1.0.0\"\n";
+    let one = "[package]\nname = \"one\"\nversion = \"1.0.0\"\n[dependencies]\nsolid = { workspace = true }\n";
+    let root = crates(&[("Cargo.toml", manifest), ("one/Cargo.toml", one), ("one/src/lib.rs", "")], &old);
+    let output = new.sbomer("upgrade", root.path(), &["--no-major"]);
+    let expected = "upgraded: Cargo.lock: 1 package stays as it is\n  upgraded: cargo/solid: 1.0.0 -> 1.5.0 (direct) in \
+                    Cargo.toml:9, Cargo.toml:12, Cargo.toml:16: 2.0.0 is another major version\n";
+    assert_eq!(text(&output.stdout), expected, "{}", text(&output.stderr));
+    let moved = manifest.replace("=1.0.0\"", "=1.5.0\"").replace("= 1.0.0'", "= 1.5.0'");
+    assert_eq!(read(&root, "Cargo.toml"), moved);
+    let output = new.sbomer("upgrade", root.path(), &[]);
+    let said = text(&output.stdout);
+    assert!(said.contains("upgraded to another major: cargo/solid: 1.5.0 -> 2.0.0"), "{said}");
+    assert_eq!(read(&root, "Cargo.toml"), moved.replace("1.5.0", "2.0.0"));
+    assert!(new.run(root.path(), "cargo", &["update", "--workspace", "--locked"]).status.success());
+}
+
+/// pnpm only warns of it, and ends well.
+#[test]
+fn a_version_whose_peers_do_not_fit_is_left() {
+    let host = |peer: &'static str| [(("1.0.0", Some(99)), &[][..]), ((peer, Some(20)), &[])];
+    let (minor, major) = (host("1.1.0"), host("2.0.0"));
+    let [old, new] = both_registries(&[
+        ("alone", &minor),
+        ("needs", &[(("1.0.0", Some(99)), &[("peer:alone", "1.0.0")])]),
+        ("duo-host", &major),
+        (
+            "duo-plugin",
+            &[
+                (("1.0.0", Some(99)), &[("peer:duo-host", "^1.0.0")]),
+                (("2.0.0", Some(20)), &[("peer:duo-host", "^2.0.0")]),
+            ],
+        ),
+        // Of two families, and only the peers say that they go together.
+        ("linter", &major),
+        (
+            "parser",
+            &[(("1.0.0", Some(99)), &[("peer:linter", "^1.0.0")]), (("2.0.0", Some(20)), &[("peer:linter", "^2.0.0")])],
+        ),
+        ("fixed", &major),
+        ("user", &[(("1.0.0", Some(99)), &[("peer:fixed", "^1.0.0")])]),
+        (
+            "broken",
+            &[(("1.0.0", Some(99)), &[("peer:absent", "^1.0.0")]), (("1.1.0", Some(20)), &[("peer:absent", "^1.0.0")])],
+        ),
+    ]);
+    if !checks_peers(&new) {
+        return;
+    }
+    let names = ["alone", "needs", "duo-host", "duo-plugin", "linter", "parser", "fixed", "user", "broken"];
+    let names: Vec<_> = names.iter().map(|name| format!("\"{name}\": \"1.0.0\"")).collect();
+    let manifest = format!("{{\"dependencies\": {{{}}}}}", names.join(", "));
+    let root = workspace(&[(".", &manifest)], "packages: [.]\nautoInstallPeers: false\n", &old);
+    let output = new.sbomer("upgrade", root.path(), &[]);
+    let said = text(&output.stdout);
+    for line in [
+        "  left: npm/alone: 1.0.0: 1.1.0 does not fit: its peers do not fit: alone does not fit for needs\n",
+        "  left: npm/fixed: 1.0.0: 2.0.0 does not fit: its peers do not fit: fixed does not fit for user\n",
+        "  upgraded to another major: npm/duo-host: 1.0.0 -> 2.0.0 (direct) in package.json:1, together with npm/duo-plugin\n",
+        "  upgraded to another major: npm/duo-plugin: 1.0.0 -> 2.0.0 (direct) in package.json:1, together with npm/duo-host\n",
+        "  upgraded to another major: npm/linter: 1.0.0 -> 2.0.0 (direct) in package.json:1, together with npm/parser\n",
+        // What was wrong before is not a reason.
+        "  upgraded: npm/broken: 1.0.0 -> 1.1.0 (direct) in package.json:1\n",
+    ] {
+        assert!(said.contains(line), "{line}{said}");
+    }
+}
+
+#[test]
+fn those_that_only_fit_together_move_and_one_that_does_not_stays() {
+    let plain = [(("1.0.0", Some(99)), &[][..]), (("1.1.0", Some(20)), &[])];
+    let [old, new] = both_registries(&[
+        ("bad", &[(("1.0.0", Some(99)), &[]), (("1.1.0", Some(20)), &[("zeds", "=9.9.9")])]),
+        ("duo_a", &[(("1.0.0", Some(99)), &[]), (("1.1.0", Some(20)), &[("duo_b", ">=1.1.0")])]),
+        ("duo_b", &plain),
+        ("zeds", &plain),
+    ]);
+    let names = ["bad", "duo_a", "duo_b", "zeds"].map(|name| format!("{name} = \"=1.0.0\"\n")).concat();
+    let manifest = format!("[package]\nname = \"api\"\nversion = \"1.0.0\"\n[dependencies]\n{names}");
+    let root = crates(&[("Cargo.toml", &manifest)], &old);
+    let output = new.sbomer("upgrade", root.path(), &[]);
+    let said = text(&output.stdout);
+    assert!(said.contains("  left: cargo/bad: 1.0.0: 1.1.0 does not fit: cargo fails: "), "{said}");
+    let moved = manifest.replace("=1.0.0", "=1.1.0").replace("bad = \"=1.1.0", "bad = \"=1.0.0");
+    assert_eq!(read(&root, "Cargo.toml"), moved, "{said}");
+    assert!(new.run(root.path(), "cargo", &["update", "--workspace", "--locked"]).status.success());
+}
+
+#[test]
+fn a_version_of_cargo_that_says_its_build_is_its_number() {
+    let releases: Releases = &[(("1.0.0+spec-1.0", Some(99)), &[]), (("1.1.0+spec-1.1", Some(20)), &[])];
+    let [old, new] = both_registries(&[("built", releases)]);
+    let manifest = "[package]\nname = \"api\"\nversion = \"1.0.0\"\n[dependencies]\nbuilt = \"=1.0.0\"\n";
+    let root = crates(&[("Cargo.toml", manifest)], &old);
+    let output = new.sbomer("upgrade", root.path(), &[]);
+    let said = text(&output.stdout);
+    assert!(said.contains("upgraded: cargo/built: 1.0.0+spec-1.0 -> 1.1.0+spec-1.1 (direct)"), "{said}");
+    assert_eq!(read(&root, "Cargo.toml"), manifest.replace("=1.0.0", "=1.1.0"));
+}
+
+#[test]
+fn many_that_do_not_fit_end_soon() {
+    let names: Vec<String> = (10..60).map(|index| format!("bad{index}")).collect();
+    let releases: Releases = &[(("1.0.0", Some(99)), &[]), (("1.1.0", Some(20)), &[("none", "=9.9.9")])];
+    let mut packages: Vec<_> = names.iter().map(|name| (name.as_str(), releases)).collect();
+    packages.push(("none", &[(("1.0.0", Some(99)), &[])]));
+    let [old, new] = both_registries(&packages);
+    let asked: String = names.iter().map(|name| format!("{name} = \"=1.0.0\"\n")).collect();
+    let manifest = format!("[package]\nname = \"api\"\nversion = \"1.0.0\"\n[dependencies]\n{asked}");
+    let root = crates(&[("Cargo.toml", &manifest)], &old);
+    let runs = tempfile::tempdir().unwrap();
+    let runs = runs.path().join("runs");
+    let cargo = std::fs::read_to_string(new.path("cargo").unwrap()).unwrap();
+    new.tool("cargo", &cargo.replacen("#!/bin/sh\n", &format!("echo >>'{}'\n", runs.display()), 1));
+    let output = new.sbomer("upgrade", root.path(), &[]);
+    assert_eq!(text(&output.stdout).matches("  left: cargo/bad").count(), names.len(), "{}", text(&output.stdout));
+    let runs = std::fs::read_to_string(runs).unwrap().lines().count();
+    assert!(runs < 50, "{runs}");
+    assert_eq!(read(&root, "Cargo.toml"), manifest);
+}
+
+#[test]
+fn a_manifest_that_changes_meanwhile_or_a_version_that_is_not_a_number_stays() {
+    let [old, new] = both_registries(&[("solid", SOLID), ("leaf", LEAF), ("lone", &[(("1.0.0-rc.1", Some(99)), &[])])]);
+    let manifest = r#"{"dependencies": {"solid": "1.0.0", "lone": "1.0.0-rc.1"}}"#;
+    let root = workspace(&[(".", manifest)], "packages: [.]\n", &old);
+    let output = new.sbomer("upgrade", root.path(), &["--no-major", "--dry-run"]);
+    let line = "  left: npm/lone: 1.0.0-rc.1: its version is not made only of numbers\n";
+    assert!(text(&output.stdout).contains(line), "{}", text(&output.stdout));
+    new.when_asked(&format!("echo >>'{}'", root.path().join("package.json").display()));
+    let lockfile = read(&root, "pnpm-lock.yaml");
+    let output = new.sbomer("upgrade", root.path(), &["--no-major"]);
+    assert!(text(&output.stderr).contains("package.json has changed meanwhile"), "{}", text(&output.stderr));
+    assert_eq!(read(&root, "pnpm-lock.yaml"), lockfile);
+    assert!(read(&root, "package.json").starts_with(manifest));
+}
+
+#[test]
+fn an_exact_version_that_would_lose_a_recent_fix_stays_and_the_others_move() {
+    let registries = Registries::new();
+    registries
+        .npm_package("fixed", &[(("1.9.1", Some(99)), &[]), (("1.10.0", Some(2)), &[]), (("2.0.0", Some(20)), &[])]);
+    registries.npm_package("user", &[(("1.0.0", Some(99)), &[("fixed", "1.9.1")])]);
+    registries.npm_package("plain", &[(("1.0.0", Some(99)), &[]), (("1.1.0", Some(20)), &[])]);
+    if !checks_peers(&registries) {
+        return;
+    }
+    let manifest = r#"{"dependencies": {"fixed": "1.10.0", "user": "1.0.0", "plain": "1.0.0"}}"#;
+    let root = workspace(&[(".", manifest)], "packages: [.]\n", &registries);
+    let output = registries.sbomer("upgrade", root.path(), &[]);
+    let said = text(&output.stdout);
+    assert!(
+        said.contains("  left: npm/fixed: 1.10.0, 1.9.1: 2.0.0 does not fit: its tool takes npm/fixed 1.10.0 away"),
+        "{said}"
+    );
+    assert_eq!(read(&root, "package.json"), manifest.replace("\"plain\": \"1.0.0\"", "\"plain\": \"1.1.0\""));
 }

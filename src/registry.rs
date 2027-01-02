@@ -380,7 +380,7 @@ fn cargo_index(package: &str, network: &mut Network) -> Result<Vec<CargoVersion>
 fn cargo(package: &str, network: &mut Network) -> Result<Vec<Release>, String> {
     let versions = cargo_index(package, network)?.into_iter().filter(|version| !version.yanked);
     let releases = versions.filter_map(|CargoVersion { vers, pubtime, .. }| {
-        Some(Release { number: Number::parse(&vers)?, published: pubtime.as_deref().and_then(date) })
+        Some(Release { number: Number::without_build(&vers)?, published: pubtime.as_deref().and_then(date) })
     });
     Ok(releases.collect())
 }
