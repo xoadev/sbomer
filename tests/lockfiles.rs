@@ -342,3 +342,18 @@ fn another_lockfile_is_left_and_said() {
         ("left: pubspec.lock: sbomer does not move this lockfile yet\nleft: go.sum: sbomer cannot read it\n", Some(0))
     );
 }
+
+#[test]
+fn the_settings_of_the_repository_that_are_harmless_are_kept() {
+    let settings = "packages: [.]\npatchedDependencies:\n  middle@1.0.0: patches/middle.patch\noverrides:\n  new: 1.0.0\n\
+                    minimumReleaseAge: 20160\nminimumReleaseAgeExclude: [ranged]\n";
+    let patch = "diff --git a/a.js b/a.js\nnew file mode 100644\n--- /dev/null\n+++ b/a.js\n@@ -0,0 +1 @@\n+1\n";
+    let root = project(&[("web/pnpm-workspace.yaml", settings), ("web/patches/middle.patch", patch)]);
+    let registries = registries(true);
+    let output = registries.sbomer("upgrade", root.path(), &[]);
+    let said = text(&output.stdout);
+    // `leaf` has to wait two weeks here, and `ranged` nothing.
+    assert!(said.contains("npm/ranged: 1.0.0 -> 1.4.0") && !said.contains("npm/leaf"), "{said}");
+    assert!(lockfiles(&root)[0].contains("patch_hash=") && lockfiles(&root)[0].contains("overrides:"));
+    assert_accepted(&registries, &root);
+}
