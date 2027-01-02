@@ -591,3 +591,52 @@ fn only_the_version_that_the_repository_asks_for_is_direct() {
     let output = new.sbomer("upgrade", root.path(), &[]);
     assert!(text(&output.stdout).contains("  upgraded: npm/leaf: 1.0.0 -> 1.3.0\n"), "{}", text(&output.stdout));
 }
+
+/// pnpm can join the copies of a package in one that was there for somebody else, which is older.
+#[test]
+fn a_step_back_within_what_there_was_is_said_unless_it_can_be_a_fix() {
+    let asks = |range| [(("1.0.0", Some(99)), range)];
+    let (any, old) = (asks(&[("leaf", "^1.0.0")][..]), asks(&[("leaf", "1.9.1")][..]));
+    let manifest = r#"{"dependencies": {"first": "1.0.0", "second": "1.0.0", "third": "1.0.0", "leaf": "^1.0.0"}}"#;
+    let back = "  goes back: npm/leaf: 1.10.0 -> 1.9.1 for first\n";
+    for (days, who, said) in [
+        (Some(20), "/^  first@1.0.0:$/,/^$/", back),
+        (
+            Some(2),
+            "/^  first@1.0.0:$/,/^$/",
+            "left: pnpm-lock.yaml: its tool goes back: npm/leaf: 1.10.0 -> 1.9.1 for first\n",
+        ),
+        (
+            None,
+            "/^  first@1.0.0:$/,/^$/",
+            "left: pnpm-lock.yaml: its tool goes back: npm/leaf: 1.10.0 -> 1.9.1 for first\n",
+        ),
+        (
+            Some(20),
+            "/^importers:/,/^packages:/",
+            "left: pnpm-lock.yaml: its tool goes back: npm/leaf: 1.10.0 -> 1.9.1 for . of the repository\n",
+        ),
+    ] {
+        let registries = Registries::new();
+        registries.npm_package("first", &any);
+        registries.npm_package("second", &any);
+        registries.npm_package("third", &old);
+        registries.npm_package("leaf", &[(("1.9.1", Some(99)), &[]), (("1.10.0", Some(20)), &[])]);
+        let root = workspace(&[(".", manifest)], "packages: [.]\n", &registries);
+        registries.npm_package("leaf", &[(("1.9.1", Some(99)), &[]), (("1.10.0", days), &[])]);
+        let joins = format!("{who}{{s/leaf: 1.10.0/leaf: 1.9.1/;s/version: 1.10.0/version: 1.9.1/;}}");
+        let script =
+            format!("case $1 in\n  --version) echo 12.0.0 ;;\n  update) sed -i '{joins}' pnpm-lock.yaml ;;\nesac\n");
+        registries.tool("pnpm", &script);
+        let output = registries.sbomer("upgrade", root.path(), &[]);
+        assert!(
+            text(&output.stdout).contains(said),
+            "{days:?} {who}: {}{}",
+            text(&output.stdout),
+            text(&output.stderr)
+        );
+        assert_eq!(text(&output.stdout).starts_with("upgraded: "), said == back);
+        let lockfile = std::fs::read_to_string(root.path().join("pnpm-lock.yaml")).unwrap();
+        assert_eq!(lockfile.matches("leaf: 1.9.1").count() == 2, said == back, "{lockfile}");
+    }
+}

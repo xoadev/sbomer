@@ -1,6 +1,6 @@
 //! `Cargo.lock`. Cargo runs what its configuration names, which does not go to the copy, and nothing of a package.
 
-use super::lockfile::{Job, Updated, WAIT_IN_DAYS, lowered, read, tool_failed};
+use super::lockfile::{Job, Updated, WAIT_IN_DAYS, read, steps_back, tool_failed};
 use crate::number::Number;
 use crate::pattern::pattern;
 use crate::registry::Stop;
@@ -55,14 +55,13 @@ pub fn update(job: &Job) -> Result<Updated, Stop> {
         }
         let text = copy.read(job.file)?;
         // Cargo goes back to an older version when the one that there is has not waited enough.
-        let lowered = lowered(job.before, &read(job.file, &text)?);
-        if lowered.is_empty() {
+        let back = steps_back(job.before, &read(job.file, &text)?);
+        let new: Vec<_> = back.into_iter().map(|back| back.name).filter(|name| !kept.contains(name)).collect();
+        if new.is_empty() {
+            // What goes back all the same is looked at with the rest of the lockfile.
             break;
         }
-        if lowered.iter().all(|name| kept.contains(name)) {
-            return Err(Stop::Left(format!("Cargo goes back to an older {}", Vec::from_iter(lowered).join(", "))));
-        }
-        kept.extend(lowered);
+        kept.extend(new);
         copy.write(job.file, job.text)?;
     }
     cargo(&["update", "--workspace", "--locked"].map(str::to_owned))?;

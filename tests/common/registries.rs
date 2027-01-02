@@ -183,6 +183,10 @@ impl Registries {
     pub fn run(&self, folder: &Path, tool: &str, arguments: &[&str]) -> Output {
         let mut tool = Command::new(self.bin.path().join(tool));
         tool.env("PATH", self.search_path()).env("CI", "1").env("NO_PROXY", "*");
+        // pnpm does not tell two ports of a registry apart in its cache, and corepack keeps its versions in the same place.
+        let corepack = || PathBuf::from(std::env::var_os("HOME").unwrap()).join(".cache/node/corepack").into();
+        tool.env("COREPACK_HOME", std::env::var_os("COREPACK_HOME").unwrap_or_else(corepack));
+        tool.env("XDG_CACHE_HOME", self.bin.path().join("cache"));
         tool.env("CARGO_HOME", self.bin.path().join("home")).current_dir(folder).args(arguments).output().unwrap()
     }
 

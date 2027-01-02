@@ -3,7 +3,7 @@
 
 use crate::address::{self, Address};
 use crate::graph;
-use crate::package::{Hash, Identity, Kind, Origin, Package, Packages, Relations, Scope};
+use crate::package::{Hash, Identity, Kind, Link, Origin, Package, Packages, Relations, Scope};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -93,9 +93,15 @@ impl Lockfile {
             }
             packages.add(package)?;
         }
-        for (importer, asked) in self.asked_by_each()? {
-            let purls = asked.into_iter().map(|key| Ok(self.package(key)?.purl)).collect::<Result<_, String>>()?;
-            packages.asked.insert(importer.to_owned(), purls);
+        for (importer, asked) in &self.importers {
+            let asked = [&asked.dependencies, &asked.optional_dependencies, &asked.dev_dependencies];
+            let asked = asked.into_iter().flatten().map(|(name, asked)| (name, &asked.version));
+            packages.links.extend(self.links(importer, None, asked)?);
+        }
+        for (key, snapshot) in &self.snapshots {
+            let package = self.package(key)?;
+            let asked = snapshot.dependencies.iter().chain(&snapshot.optional_dependencies);
+            packages.links.extend(self.links(&package.name, package.version.as_deref(), asked)?);
         }
         packages.direct_is_partial |= self.links_out();
         Ok(())
@@ -128,14 +134,18 @@ impl Lockfile {
         Ok((shipped, development))
     }
 
-    /// What each importer asks for, whatever it is for.
-    fn asked_by_each(&self) -> Result<Vec<(&str, Vec<&str>)>, String> {
-        let importers = self.importers.iter().map(|(directory, importer)| {
-            let asked = [&importer.dependencies, &importer.optional_dependencies, &importer.dev_dependencies];
-            let asked = asked.into_iter().flatten().map(|(name, asked)| (name, &asked.version));
-            Ok((directory.as_str(), self.keys(asked)?))
-        });
-        importers.collect()
+    fn links<'names>(
+        &self,
+        who: &str,
+        version: Option<&str>,
+        asked: impl Iterator<Item = (&'names String, &'names String)>,
+    ) -> Result<Vec<Link>, String> {
+        let from_outside = asked.filter(|(_, version)| !version.starts_with("link:"));
+        let link = |(alias, gets): (&String, &String)| {
+            let purl = self.package(self.key(alias, gets)?)?.purl;
+            Ok(Link { who: who.to_owned(), version: version.map(str::to_owned), alias: alias.clone(), purl })
+        };
+        from_outside.map(link).collect()
     }
 
     fn needs(&self, snapshot: &Snapshot) -> Result<Vec<&str>, String> {

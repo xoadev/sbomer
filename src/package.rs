@@ -126,12 +126,22 @@ impl Package {
     }
 }
 
+/// What a package gets for a name. There is one for each set of its peers.
+#[derive(Debug)]
+pub struct Link {
+    pub who: String,
+    /// None for a package of the repository.
+    pub version: Option<String>,
+    pub alias: String,
+    pub purl: String,
+}
+
 /// The packages of a component, one per purl, in order.
 #[derive(Debug, Default)]
 pub struct Packages {
     by_purl: BTreeMap<String, Package>,
-    /// What each package of the repository asks for itself, by its purls, when it is not one of these packages.
-    pub asked: BTreeMap<String, BTreeSet<String>>,
+    /// What each one gets for each name that it asks by, when the lockfile says more of it than `needs`.
+    pub links: Vec<Link>,
     /// The component asks for something that no file describes.
     pub direct_is_partial: bool,
     /// What somebody has to know of how it was read.
@@ -168,7 +178,7 @@ impl Packages {
     pub fn merge(&mut self, other: Packages) -> Result<(), String> {
         self.direct_is_partial |= other.direct_is_partial;
         self.warnings.extend(other.warnings);
-        self.asked.extend(other.asked);
+        self.links.extend(other.links);
         other.by_purl.into_values().try_for_each(|package| self.add(package))
     }
 

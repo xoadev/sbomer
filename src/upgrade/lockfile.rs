@@ -1,6 +1,7 @@
 //! Moves the packages of a lockfile with the tool that wrote it. What is said of them comes from comparing the lockfile
 //! before and after, and not from what the tool prints.
 
+use super::back::{self, Back, Link, line};
 use super::{Status, cargo, pnpm};
 use crate::address::LOCAL;
 use crate::network::Network;
@@ -80,15 +81,11 @@ pub struct Versions {
     dependents: BTreeSet<String>,
 }
 
-/// A package of the lockfile with its version, or one of the repository, which has none.
-type Who = (String, Option<Version>);
-
 #[derive(Default)]
 pub struct Contents {
     /// By the name of each package.
     pub versions: BTreeMap<String, Versions>,
-    /// The versions that each one gets of what it asks for, by its name.
-    gets: BTreeMap<Who, BTreeMap<String, BTreeSet<Version>>>,
+    links: Vec<Link>,
 }
 
 /// What is said of a lockfile.
@@ -98,9 +95,20 @@ pub struct LockfileRow {
     pub status: Status,
     /// Those that move, and those that were asked for by their name.
     packages: Vec<PackageRow>,
+    /// Who gets an older version, which others had, while the newer one stays for others too.
+    goes_back: Vec<BackRow>,
     /// How many others there are, which stay as they were.
     unchanged: usize,
     reason: Option<String>,
+}
+
+#[derive(Serialize)]
+struct BackRow {
+    /// With its type.
+    name: String,
+    from: String,
+    to: String,
+    who: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -171,83 +179,58 @@ pub fn read(file: &str, text: &str) -> Result<Contents, Stop> {
         known.direct.extend(package.version.clone().filter(|_| package.direct));
         names.insert(package.purl.as_str(), package);
     }
-    let mut gets: BTreeMap<Who, BTreeMap<String, BTreeSet<Version>>> = BTreeMap::new();
-    let by_themselves = packages.iter().map(|package| {
-        let version = package.version.as_deref().filter(|_| !is_own(&package.purl));
-        ((package.name.clone(), version.and_then(parse)), &package.needs)
-    });
-    let by_importers = packages.asked.iter().map(|(importer, asked)| ((format!("./{importer}"), None), asked));
-    for (who, needs) in by_themselves.chain(by_importers) {
-        for needed in needs.iter().filter_map(|purl| names.get(purl.as_str())) {
-            if who.1.is_some()
-                && let Some(needed) = versions.get_mut(&needed.name)
-            {
-                needed.dependents.insert(who.0.clone());
+    for package in packages.iter().filter(|package| !is_own(&package.purl)) {
+        for needed in package.needs.iter().filter_map(|purl| names.get(purl.as_str())) {
+            if let Some(needed) = versions.get_mut(&needed.name) {
+                needed.dependents.insert(package.name.clone());
             }
-            let got = gets.entry(who.clone()).or_default().entry(needed.name.clone()).or_default();
-            got.extend(needed.version.as_deref().and_then(parse));
         }
     }
-    Ok(Contents { versions, gets })
+    let mut links = Vec::new();
+    let mut link = |who: &str, version: Option<&str>, alias: Option<&str>, purl: &String| {
+        let Some(needed) = names.get(purl.as_str()) else { return };
+        links.extend(needed.version.as_deref().and_then(parse).map(|gets| Link {
+            who: who.to_owned(),
+            version: version.and_then(parse),
+            alias: alias.unwrap_or(&needed.name).to_owned(),
+            name: needed.name.clone(),
+            gets,
+        }));
+    };
+    for package::Link { who, version, alias, purl } in &packages.links {
+        link(who, version.as_deref(), Some(alias), purl);
+    }
+    for package in packages.iter().filter(|_| packages.links.is_empty()) {
+        let version = package.version.as_deref().filter(|_| !is_own(&package.purl));
+        package.needs.iter().for_each(|purl| link(&package.name, version, None, purl));
+    }
+    Ok(Contents { versions, links })
 }
 
 fn parse(version: &str) -> Option<Version> {
     Version::parse(version).ok()
 }
 
-/// The packages of which somebody gets an older version than before. The list of versions does not say it: several can
-/// become one, and another can appear between them.
-pub fn lowered(before: &Contents, after: &Contents) -> BTreeSet<String> {
-    let mut lowered = BTreeSet::new();
-    for (who, got) in &before.gets {
-        // One that was there already gets what it did, whoever goes to it now.
-        let Some(now) = after.same(who).filter(|now| *now == who || !before.gets.contains_key(now)) else { continue };
-        let gets = &after.gets[now];
-        for (name, versions) in got {
-            // Under two names, it can ask for two versions of the same package.
-            let mut pairs = versions.iter().rev().zip(gets.get(name).into_iter().flatten().rev());
-            if pairs.any(|(before, after)| after < before) {
-                lowered.insert(name.clone());
-            }
-        }
-    }
-    lowered
-}
-
-impl Contents {
-    /// Who was before, or the newest version of its own line that takes its place.
-    fn same(&self, (name, version): &Who) -> Option<&Who> {
-        let mut named = self.gets.range((name.clone(), None)..).map(|(who, _)| who).take_while(|who| who.0 == *name);
-        let Some(version) = version else { return named.find(|who| who.1.is_none()) };
-        let of_its_line = named.filter(|who| who.1.as_ref().is_some_and(|other| line(other) == line(version)));
-        let of_its_line: Vec<_> = of_its_line.collect();
-        of_its_line.iter().find(|who| who.1.as_ref() == Some(version)).or(of_its_line.last()).copied()
-    }
-}
-
-/// The versions that can take the place of another: those with the same first number that is not zero.
-fn line(version: &Version) -> (u64, u64, u64) {
-    match (version.major, version.minor) {
-        (0, 0) => (0, 0, version.patch),
-        (0, minor) => (0, minor, 0),
-        (major, _) => (major, 0, 0),
-    }
+pub fn steps_back(before: &Contents, after: &Contents) -> BTreeSet<Back> {
+    back::steps_back(&before.links, &after.links)
 }
 
 /// Works out a lockfile, and says what happens to it and its new text when it changes.
 pub fn upgrade(job: &Job, wait: Wait, network: &mut Network) -> (LockfileRow, Option<String>) {
     match moved(job, wait, network) {
-        Ok((packages, text)) => {
+        Ok((packages, goes_back, text)) => {
             let is_moved = |row: &&PackageRow| !matches!(row.status, PackageStatus::UpToDate | PackageStatus::Left);
             let moved = packages.iter().filter(is_moved).count();
             let gone_or_moved = packages.iter().filter(|row| row.status != PackageStatus::Added).count();
             let status = match moved {
+                // Somebody can get another version of those that there were.
+                0 if text != job.text => Status::Upgraded,
                 0 if packages.iter().any(|row| row.status == PackageStatus::Left) => Status::Left,
                 0 => Status::UpToDate,
                 _ => Status::Upgraded,
             };
             let unchanged = job.before.versions.len() - gone_or_moved;
-            let row = LockfileRow { file: job.file.to_owned(), status, packages, unchanged, reason: None };
+            let row = LockfileRow { file: job.file.to_owned(), status, packages, goes_back, unchanged, reason: None };
             (row, Some(text).filter(|text| text != job.text))
         }
         Err(Stop::Left(reason)) => {
@@ -259,7 +242,7 @@ pub fn upgrade(job: &Job, wait: Wait, network: &mut Network) -> (LockfileRow, Op
     }
 }
 
-fn moved(job: &Job, wait: Wait, network: &mut Network) -> Result<(Vec<PackageRow>, String), Stop> {
+fn moved(job: &Job, wait: Wait, network: &mut Network) -> Result<(Vec<PackageRow>, Vec<BackRow>, String), Stop> {
     let registry = registry(job.file).ok_or_else(not_yet)?;
     let (text, unwaited) = if job.before.versions.keys().any(|name| job.wants(name)) {
         let Updated { text, unwaited } = match registry {
@@ -271,9 +254,17 @@ fn moved(job: &Job, wait: Wait, network: &mut Network) -> Result<(Vec<PackageRow
         (job.text.to_owned(), Box::new(|_: &str, _: &str| false) as Is)
     };
     let after = read(job.file, &text)?;
-    let lowered = lowered(job.before, &after);
-    if !lowered.is_empty() {
-        return Err(Stop::Left(format!("its tool goes back to an older {}", Vec::from_iter(lowered).join(", "))));
+    let mut goes_back = Vec::new();
+    for back in steps_back(job.before, &after) {
+        let source = Source::new(registry, &back.name).map_err(Stop::Left)?;
+        let date = source.dates(network)?.get(&back.from.to_string()).copied();
+        let name = source.to_string();
+        let row = BackRow { name, from: back.from.to_string(), to: back.to.to_string(), who: back.who };
+        // One that has not waited a week is a fix that somebody asked for without it.
+        if !back.is_within || Wait::a_week().refuses(date).is_some() {
+            return Err(Stop::Left(format!("its tool goes back: {row}")));
+        }
+        goes_back.push(row);
     }
     let after = after.versions;
     let none = Versions::default();
@@ -317,19 +308,21 @@ fn moved(job: &Job, wait: Wait, network: &mut Network) -> Result<(Vec<PackageRow
             } else {
                 new
             },
-            direct: new_or_gone(from, to).any(|version| from.direct.contains(version) || to.direct.contains(version)),
+            direct: is_direct(from, to),
             major: is_to_another_major(from, to),
             reason,
         });
     }
-    Ok((rows, text))
+    Ok((rows, goes_back, text))
 }
 
-fn new_or_gone<'versions>(
-    from: &'versions Versions,
-    to: &'versions Versions,
-) -> impl Iterator<Item = &'versions String> {
-    from.numbers.symmetric_difference(&to.numbers)
+/// Whether the repository asks itself for one of the versions that come or go, or for any when none does.
+fn is_direct(from: &Versions, to: &Versions) -> bool {
+    let mut moves = from.numbers.symmetric_difference(&to.numbers).peekable();
+    if moves.peek().is_none() {
+        return !to.direct.is_empty();
+    }
+    moves.any(|version| from.direct.contains(version) || to.direct.contains(version))
 }
 
 /// Whether a version is of a line that was not there.
@@ -365,7 +358,14 @@ fn ages(versions: &BTreeSet<String>, dates: &HashMap<String, OffsetDateTime>, wa
 
 impl LockfileRow {
     pub fn still(file: &str, status: Status, unchanged: usize, reason: String) -> Self {
-        LockfileRow { file: file.to_owned(), status, packages: Vec::new(), unchanged, reason: Some(reason) }
+        LockfileRow {
+            file: file.to_owned(),
+            status,
+            packages: Vec::new(),
+            goes_back: Vec::new(),
+            unchanged,
+            reason: Some(reason),
+        }
     }
 }
 
@@ -379,7 +379,15 @@ impl fmt::Display for LockfileRow {
             1 => formatter.write_str(": 1 package stays as it is")?,
             count => write!(formatter, ": {count} packages stay as they are")?,
         }
-        self.packages.iter().try_for_each(|package| write!(formatter, "\n  {package}"))
+        self.packages.iter().try_for_each(|package| write!(formatter, "\n  {package}"))?;
+        self.goes_back.iter().try_for_each(|back| write!(formatter, "\n  goes back: {back}"))
+    }
+}
+
+impl fmt::Display for BackRow {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}: {} -> {}", self.name, self.from, self.to)?;
+        self.who.iter().try_for_each(|who| write!(formatter, " for {who}"))
     }
 }
 
@@ -388,14 +396,13 @@ impl fmt::Display for PackageRow {
         let listed = |versions: &BTreeSet<String>| versions.iter().cloned().collect::<Vec<_>>().join(", ");
         let (from, to) = (listed(&self.from), listed(&self.to));
         let name = &self.name;
+        let major = if self.major { " another major" } else { "" };
         match self.status {
             // One of its versions can go without another that takes its place, or the other way round.
             PackageStatus::Upgraded if to.is_empty() => write!(formatter, "removed: {name}: {from}"),
-            PackageStatus::Upgraded if from.is_empty() => write!(formatter, "added: {name}: {to}"),
-            PackageStatus::Upgraded => {
-                let major = if self.major { " to another major" } else { "" };
-                write!(formatter, "upgraded{major}: {name}: {from} -> {to}")
-            }
+            PackageStatus::Upgraded if from.is_empty() => write!(formatter, "added{major}: {name}: {to}"),
+            PackageStatus::Upgraded if self.major => write!(formatter, "upgraded to{major}: {name}: {from} -> {to}"),
+            PackageStatus::Upgraded => write!(formatter, "upgraded: {name}: {from} -> {to}"),
             PackageStatus::Added => write!(formatter, "added: {name}: {to}"),
             PackageStatus::Removed => write!(formatter, "removed: {name}: {from}"),
             PackageStatus::UpToDate => write!(formatter, "up to date: {name}: {to}"),
@@ -411,54 +418,6 @@ impl fmt::Display for PackageRow {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Who asks, by its name and its version, and what it gets of `a`.
-    type Asks<'text> = &'text [(&'text str, &'text str, &'text [&'text str])];
-
-    fn contents(asks: Asks) -> Contents {
-        let mut contents = Contents::default();
-        for (who, version, gets) in asks {
-            let gets = gets.iter().map(|version| parse(version).unwrap()).collect();
-            contents.gets.insert(((*who).to_owned(), parse(version)), BTreeMap::from([("a".to_owned(), gets)]));
-        }
-        contents
-    }
-
-    #[test]
-    fn a_package_goes_back_when_somebody_gets_an_older_one() {
-        let cases: &[(Asks, Asks, bool)] = &[
-            // Each on its own line, and one of them goes back.
-            (
-                &[("./.", "", &["1.0.5"]), ("./b", "", &["2.0.3"])],
-                &[("./.", "", &["1.0.6"]), ("./b", "", &["2.0.2"])],
-                true,
-            ),
-            // Several become fewer.
-            (
-                &[("x", "1.0.0", &["8.1.2"]), ("y", "1.0.0", &["8.1.4"]), ("z", "1.0.0", &["9.2.3"])],
-                &[("x", "1.0.0", &["8.1.2"]), ("y", "2.0.0", &["9.3.0"]), ("z", "1.0.0", &["9.3.0"])],
-                false,
-            ),
-            // One in between appears.
-            (
-                &[("x", "1.0.0", &["6.16.0"]), ("y", "1.0.0", &["6.17.1"])],
-                &[("x", "1.0.0", &["6.16.0"]), ("y", "1.0.0", &["6.17.2"]), ("z", "1.0.0", &["6.16.3"])],
-                false,
-            ),
-            // Who asks for it moves, and takes what was fixed back.
-            (&[("x", "1.0.0", &["1.0.5"])], &[("x", "1.0.1", &["1.0.4"])], true),
-            (&[("x", "1.0.0", &["1.0.5"])], &[("x", "2.0.0", &["1.0.4"])], false),
-            (&[("x", "1.0.0", &["1.0.5"]), ("x", "1.1.0", &["1.0.4"])], &[("x", "1.1.0", &["1.0.4"])], false),
-            // To another major, and by two names.
-            (&[("x", "1.0.0", &["2.0.3"])], &[("x", "1.0.0", &["1.9.0"])], true),
-            (&[("x", "1.0.0", &["1.0.5", "2.0.3"])], &[("x", "1.0.0", &["1.0.5", "2.0.4"])], false),
-            (&[("x", "1.0.0", &["1.0.5", "2.0.3"])], &[("x", "1.0.0", &["1.0.4", "2.0.3"])], true),
-            (&[("x", "1.0.0", &["1.0.5"])], &[], false),
-        ];
-        for (before, after, is_lowered) in cases {
-            assert_eq!(!lowered(&contents(before), &contents(after)).is_empty(), *is_lowered, "{before:?} {after:?}");
-        }
-    }
 
     #[test]
     fn a_line_that_was_not_there_is_another_major() {
