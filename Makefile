@@ -17,7 +17,7 @@ include $(foreach linter,markdown yaml shell actions typos editorconfig rust,.xo
 	@git -C $(@D) fetch -q --depth 1 https://github.com/xoadev/xoa-base $(XOA_BASE)
 	@git -C $(@D) checkout -q FETCH_HEAD && touch $@
 
-.PHONY: check lint format build test cli release-files hooks clean
+.PHONY: check lint format build test test-lockfiles cli release-files hooks clean
 
 check: lint build test ## Everything CI runs (`make -k check` to see every failure at once)
 	@echo "check: OK"
@@ -31,6 +31,9 @@ build: ## Compile the crate, tests included
 
 test: ## Run the tests
 	@tools/cargo.sh test
+
+test-lockfiles: ## Only the tests that run pnpm and Cargo, with the ones of the PATH
+	@tools/cargo.sh test --test lockfiles
 
 cli: ## The static binary (VARIANT=release for the published one; ARCH="x86_64 aarch64" for both)
 	@VARIANT=$(VARIANT) ARCH="$(ARCH)" tools/cargo.sh cli

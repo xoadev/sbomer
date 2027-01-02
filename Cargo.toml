@@ -18,11 +18,9 @@ regex = "=1.13.2"
 serde = { version = "=1.0.230", features = ["derive"] }
 serde-saphyr = { version = "=3.1.0", default-features = false, features = ["deserialize"] }
 serde_json = { version = "=1.0.157", features = ["raw_value"] }
+tempfile = "=3.27.0"
 time = { version = "=0.3.55", default-features = false, features = ["std", "formatting", "macros", "parsing"] }
 toml = { version = "=1.2.3", default-features = false, features = ["std", "parse", "serde"] }
-
-[dev-dependencies]
-tempfile = "=3.27.0"
 
 # CycloneDX's schemas are as published.
 [package.metadata.typos.files]

@@ -9,8 +9,12 @@ A command-line tool that reads the versions a repository declares, through its `
 
 ## Rules
 
-- **Only `upgrade` opens the network**, by running `curl` from `src/network.rs`, and no other
-  command runs another tool, but `check` and `init`, which ask git for the files it tracks.
+- **Only `upgrade` opens the network**, by running `curl` from `src/network.rs` and the tool of a
+  lockfile from `src/tool.rs`. No other command runs another tool, but git, which says the files it
+  tracks.
+- **No code of the repository runs**, nor of a package: a pull request can write any of its files. A
+  tool only sees the copy that `src/tool.rs` makes, and what goes there is a list of what is known
+  to be harmless. What is not in it leaves the lockfile, with a test in `tests/lockfiles.rs`.
 - **What a registry answers is text from outside**, and so is a name that goes in an address:
   `src/registry.rs` checks both, and the host is always one of its own.
 - **Every version read keeps its file and its position** (`src/reference.rs`), so that it can be

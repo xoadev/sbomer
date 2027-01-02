@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The Rust build, for the Makefile: the toolchain rust-toolchain.toml pins, and static musl binaries.
 #
-#   tools/cargo.sh build | test | cli | artifact [arch] | clean
+#   tools/cargo.sh build | test [cargo's options] | cli | artifact [arch] | clean
 #
 #   VARIANT=debug|release   what `cli` and `artifact` mean
 #   ARCH="x86_64 aarch64"   what `cli` builds (default: this machine's)
@@ -40,7 +40,7 @@ host_arch() {
 
 case "${1:-}" in
   build) cargo build --all-targets --locked ;;
-  test) cargo test --locked ;;
+  test) cargo test --locked "${@:2}" ;;
   cli)
     for arch in ${ARCH:-$(host_arch)}; do
       flags=(--locked --target "$arch-unknown-linux-musl")
