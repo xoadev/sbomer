@@ -1,6 +1,6 @@
 //! Whether somebody gets an older version than before, which can undo a fix. The list of versions of a package does not
 //! say it: several can become one, and another can appear between them. So both lockfiles are walked at once, from the
-//! packages of the repository, and what each one gets for a name is compared with what it got.
+//! packages of the repository and from what is in both, and what each one gets for a name is compared with what it got.
 
 use cargo_lock::Version;
 use std::cmp::Reverse;
@@ -49,8 +49,9 @@ type Pair<'graph> = (&'graph str, &'graph str);
 pub fn steps_back(before: &Graph, after: &Graph) -> BTreeSet<Back> {
     let (versions, versions_now) = (before.versions(), after.versions());
     let mut back = BTreeSet::new();
-    let is_root = |key: &&String| before.copies[*key].version.is_none() && after.copies.contains_key(*key);
-    let mut pending: Vec<Pair> = before.copies.keys().filter(is_root).map(|key| (key.as_str(), key.as_str())).collect();
+    // A copy that is still there is compared whoever asks for it now.
+    let in_both = before.copies.keys().filter(|key| after.copies.contains_key(*key));
+    let mut pending: Vec<Pair> = in_both.map(|key| (key.as_str(), key.as_str())).collect();
     let mut seen: BTreeSet<Pair> = pending.iter().copied().collect();
     while let Some((who, who_now)) = pending.pop() {
         for (from_key, to_key) in pairs(before, who, after, who_now) {
@@ -134,10 +135,10 @@ fn fates<'graph>(
     name: &'graph str,
     version: &'graph Version,
 ) -> impl Iterator<Item = Fate> {
-    let got = before.links(name).filter(move |(_, _, got)| *got == version);
-    got.map(move |(who, alias, _)| {
-        let same = move |(other, by, _): &(&str, &str, &Version)| *other == who && *by == alias;
-        if after.links(name).filter(same).any(|(.., gets)| gets >= version) {
+    let got = before.links(name).filter(move |(_, got)| *got == version);
+    got.map(move |(who, _)| {
+        let same = move |(other, _): &(&str, &Version)| *other == who;
+        if after.links(name).filter(same).any(|(_, gets)| gets >= version) {
             Fate::GetsNewer
         } else if after.links(name).filter(same).count() < before.links(name).filter(same).count() {
             Fate::GoesAway
@@ -156,15 +157,12 @@ impl Graph {
         found
     }
 
-    /// Who gets a package, by what name, and the version of each.
-    fn links<'graph>(
-        &'graph self,
-        name: &'graph str,
-    ) -> impl Iterator<Item = (&'graph str, &'graph str, &'graph Version)> {
-        let all = self.gets.iter().flat_map(|(who, got)| got.iter().map(move |(alias, key)| (who, alias, key)));
-        all.filter_map(move |(who, alias, key)| {
+    /// Who gets a package, and the version of each.
+    fn links<'graph>(&'graph self, name: &'graph str) -> impl Iterator<Item = (&'graph str, &'graph Version)> {
+        let all = self.gets.iter().flat_map(|(who, got)| got.iter().map(move |(_, key)| (who, key)));
+        all.filter_map(move |(who, key)| {
             let Copy { name: of, version } = &self.copies[key];
-            (of == name).then_some((self.copies[who].name.as_str(), alias.as_str(), version.as_ref()?))
+            (of == name).then_some((self.copies[who].name.as_str(), version.as_ref()?))
         })
     }
 
@@ -180,10 +178,12 @@ impl Graph {
 /// What somebody got for each name with what it gets now. In `Cargo.lock`, one can get several versions by the same name:
 /// those of the same line are compared first, from the newest, and one left over with the oldest.
 fn pairs<'graph>(before: &'graph Graph, who: &str, after: &'graph Graph, who_now: &str) -> Vec<Pair<'graph>> {
-    let (got, mut gets) = (before.by_alias(who), after.by_alias(who_now));
+    let (got, gets) = (before.by_alias(who), after.by_alias(who_now));
+    // A package can change only the name that it is asked by: those that are in one side only go by their package.
+    let (mut got_now, mut gets_now) = (by_name_or_package(before, &got, &gets), by_name_or_package(after, &gets, &got));
     let mut pairs = Vec::new();
-    for (alias, mut got) in got {
-        let Some(mut gets) = gets.remove(alias) else { continue };
+    while let Some((name, mut got)) = got_now.pop_first() {
+        let Some(mut gets) = gets_now.remove(&name) else { continue };
         got.sort_by_key(|key| Reverse(before.copies[*key].version.clone()));
         gets.sort_by_key(|key| Reverse(after.copies[*key].version.clone()));
         let of_same_line = |key: &str, other: &str| {
@@ -202,6 +202,23 @@ fn pairs<'graph>(before: &'graph Graph, who: &str, after: &'graph Graph, who_now
         pairs.extend(gets.into_iter().map(|key| (rest.next().unwrap_or(oldest), key)));
     }
     pairs
+}
+
+/// What is got by each name that the other side has too, and by its package what is got by another.
+fn by_name_or_package<'graph>(
+    graph: &'graph Graph,
+    own: &BTreeMap<&'graph str, Vec<&'graph str>>,
+    other: &BTreeMap<&str, Vec<&str>>,
+) -> BTreeMap<(bool, &'graph str), Vec<&'graph str>> {
+    let mut found: BTreeMap<(bool, &str), Vec<&str>> = BTreeMap::new();
+    for (alias, keys) in own {
+        for key in keys {
+            let is_shared = other.contains_key(alias);
+            let name = if is_shared { *alias } else { graph.copies[*key].name.as_str() };
+            found.entry((is_shared, name)).or_default().push(key);
+        }
+    }
+    found
 }
 
 /// Whether there is a version that can take the place of another: the same, or a later one of its line.
@@ -398,6 +415,50 @@ mod tests {
                 ],
                 &["r > x@2.0.0 > a@1.9.1", "q > x@2.0.0", "s > x@2.0.0", "r > y@1.0.0 > a@1.10.0"],
                 &["a 1.10.0 1.9.1?"],
+            ),
+        ]);
+    }
+
+    #[test]
+    fn a_copy_that_is_still_there_is_compared_whoever_asks_for_it() {
+        assert_steps(&[
+            (
+                &["r > m@1.0.0 > y@1.0.0 > x@1.0.0 > a@1.10.0", "r > w@1.0.0 > a@1.9.1"],
+                &["r > m@1.1.0 > z@1.0.0 > x@1.0.0 > a@1.9.1", "r > w@1.0.0 > a@1.9.1"],
+                &["a 1.10.0 1.9.1"],
+            ),
+            (
+                &["r > m@1.0.0 > y@1.0.0 > x@1.0.0 > a@1.10.0", "r > w@1.0.0 > a@1.9.1"],
+                &["r > m@1.1.0 > x@1.0.0 > a@1.9.1", "r > w@1.0.0 > a@1.9.1"],
+                &["a 1.10.0 1.9.1"],
+            ),
+            (
+                &["r > y@1.0.0 > x@1.0.0 > a@1.10.0", "r > w@1.0.0 > a@1.9.1", "r > v@1.0.0 > a@1.10.0"],
+                &["r > z@1.0.0 > x@1.0.0 > a@1.9.1", "r > w@1.0.0 > a@1.9.1", "r > v@1.0.0 > a@1.10.0"],
+                &["a 1.10.0 1.9.1?"],
+            ),
+        ]);
+    }
+
+    #[test]
+    fn a_dependency_that_changes_its_name_is_paired_by_its_package() {
+        assert_steps(&[
+            (
+                &["r > a@1.10.0", "r > w@1.0.0 > a@1.9.1"],
+                &["r > o=a@1.9.1", "r > w@1.0.0 > a@1.9.1"],
+                &["a 1.10.0 1.9.1"],
+            ),
+            (
+                &["r > x@1.0.0 > o=a@1.10.0", "r > w@1.0.0 > a@1.9.1"],
+                &["r > x@1.1.0 > p=a@1.9.1", "r > w@1.0.0 > a@1.9.1"],
+                &["a 1.10.0 1.9.1"],
+            ),
+            (&["r > a@1.0.5", "r > o=a@2.0.3"], &["r > a@1.0.6", "r > p=a@2.0.4"], &[]),
+            (&["r > o=a@1.0.5", "r > p=a@2.0.3"], &["r > q=a@1.0.6", "r > s=a@2.0.4"], &[]),
+            (
+                &["r > o=a@1.0.5", "r > p=a@2.0.3"],
+                &["r > q=a@1.0.6", "r > s=a@2.0.2"],
+                &["a 2.0.3 1.0.6", "a 2.0.3 2.0.2"],
             ),
         ]);
     }
