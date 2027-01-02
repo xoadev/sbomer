@@ -693,3 +693,95 @@ fn copies_that_are_joined_go_back_too() {
         assert_eq!(said.starts_with("upgraded: "), is_said, "{said}");
     }
 }
+
+/// A `pnpm-lock.yaml` with who gets what, by the key of each copy: `.` is the repository.
+fn lockfile_of(links: &[(&str, &str, &str)]) -> String {
+    let mut snapshots: std::collections::BTreeMap<&str, Vec<(&str, &str)>> = std::collections::BTreeMap::new();
+    for (who, alias, gets) in links {
+        snapshots.entry(who).or_default().push((alias, gets));
+        snapshots.entry(gets).or_default();
+    }
+    let version = |alias: &str, key: &str| key.strip_prefix(&format!("{alias}@")).unwrap_or(key).to_owned();
+    let asked = snapshots.remove(".").unwrap();
+    let asked = asked.iter().map(|(alias, key)| {
+        format!("      {alias}:\n        specifier: '*'\n        version: {}\n", version(alias, key))
+    });
+    let keys: std::collections::BTreeSet<&str> = snapshots.keys().map(|key| key.split('(').next().unwrap()).collect();
+    let packages = keys.iter().map(|key| format!("  {key}:\n    resolution: {{integrity: sha512-AQI=}}\n"));
+    let copies = snapshots.iter().map(|(key, gets)| {
+        let gets: String =
+            gets.iter().map(|(alias, key)| format!("      {alias}: {}\n", version(alias, key))).collect();
+        if gets.is_empty() { format!("  {key}: {{}}\n") } else { format!("  {key}:\n    dependencies:\n{gets}") }
+    });
+    format!(
+        "lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n{}packages:\n{}snapshots:\n{}",
+        asked.collect::<String>(),
+        packages.collect::<String>(),
+        copies.collect::<String>()
+    )
+}
+
+/// Whoever got it: who asks for it, and what it is asked by, change at the same time.
+#[test]
+fn a_fix_less_than_a_week_old_is_never_lost_for_an_older_one() {
+    let before = [(".", "yyyy", "yyyy@1.0.0"), (".", "wwww", "wwww@1.0.0"), ("wwww@1.0.0", "leaf", "leaf@1.9.1")];
+    let (before, after) = (&before[..], [(".", "zzzz", "zzzz@1.0.0"), before[1], before[2]]);
+    let shapes = [
+        // With a new peer, with another version, and by another name.
+        (("xxxx", "xxxx@1.0.0(host@1.0.0)"), ("xxxx", "xxxx@1.0.0(host@2.0.0)")),
+        (("xxxx", "xxxx@1.0.0"), ("xxxx", "xxxx@1.0.1")),
+        (("xxxx", "xxxx@1.0.0"), ("other", "xxxx@1.0.1")),
+    ];
+    for (days, is_left) in [(Some(2), true), (None, true), (Some(20), false)] {
+        for ((was_by, was), (is_by, is)) in shapes {
+            let before = [before, &[("yyyy@1.0.0", was_by, was), (was, "leaf", "leaf@1.10.0")]].concat();
+            let after = [&after[..], &[("zzzz@1.0.0", is_by, is), (is, "leaf", "leaf@1.9.1")]].concat();
+            let root = repository(&[
+                ("sbomer.yaml", "components:\n  web:\n    - pnpm-lock.yaml\n"),
+                ("package.json", "{}"),
+                ("pnpm-lock.yaml", &lockfile_of(&before)),
+                ("after", &lockfile_of(&after)),
+            ]);
+            let registries = Registries::new();
+            registries.npm_package("leaf", &[(("1.9.1", Some(99)), &[]), (("1.10.0", days), &[])]);
+            registries.npm_package("zzzz", &[(("1.0.0", Some(99)), &[])]);
+            registries.npm_package("xxxx", &[(("1.0.0", Some(99)), &[]), (("1.0.1", Some(99)), &[])]);
+            let after = root.path().join("after");
+            let update = format!("cp '{}' pnpm-lock.yaml", after.display());
+            registries.tool("pnpm", &format!("case $1 in\n  --version) echo 12.0.0 ;;\n  update) {update} ;;\nesac\n"));
+            let output = registries.sbomer("upgrade", root.path(), &[]);
+            let said = text(&output.stdout);
+            let line =
+                "left: pnpm-lock.yaml: its tool takes npm/leaf 1.10.0 away, and leaves only older ones of its line\n";
+            assert_eq!(said == line, is_left, "{days:?} {was} {is}: {said}{}", text(&output.stderr));
+            assert!(is_left || said.contains("  removed: npm/leaf: 1.10.0"), "{days:?} {was} {is}: {said}");
+        }
+    }
+}
+
+/// The shape of a real lockfile: a version goes away with who asked for it, and another stays as it was.
+#[test]
+fn a_version_that_goes_away_with_who_asked_for_it_moves() {
+    let stays =
+        [(".", "zzzz", "zzzz@1.0.0"), ("zzzz@1.0.0", "xxxx", "xxxx@10.9.1"), ("xxxx@10.9.1", "leaf", "leaf@8.1.2")];
+    let goes =
+        [(".", "yyyy", "yyyy@5.0.8"), ("yyyy@5.0.8", "xxxx", "xxxx@10.5.0"), ("xxxx@10.5.0", "leaf", "leaf@8.1.4")];
+    let comes = [(".", "wwww", "wwww@1.0.0"), ("wwww@1.0.0", "leaf", "leaf@9.3.0")];
+    let root = repository(&[
+        ("sbomer.yaml", "components:\n  web:\n    - pnpm-lock.yaml\n"),
+        ("package.json", "{}"),
+        ("pnpm-lock.yaml", &lockfile_of(&[stays, goes].concat())),
+        ("after", &lockfile_of(&[&stays[..], &comes].concat())),
+    ]);
+    let registries = Registries::new();
+    registries.npm_package("leaf", &["8.1.2", "8.1.4", "9.3.0"].map(|version| ((version, Some(30)), &[][..])));
+    registries.npm_package("wwww", &[(("1.0.0", Some(30)), &[])]);
+    registries.npm_package("xxxx", &["10.5.0", "10.9.1"].map(|version| ((version, Some(30)), &[][..])));
+    registries.npm_package("yyyy", &[(("5.0.8", Some(30)), &[])]);
+    let update = format!("cp '{}' pnpm-lock.yaml", root.path().join("after").display());
+    registries.tool("pnpm", &format!("case $1 in\n  --version) echo 12.0.0 ;;\n  update) {update} ;;\nesac\n"));
+    let output = registries.sbomer("upgrade", root.path(), &[]);
+    let said = text(&output.stdout);
+    assert!(said.starts_with("upgraded: pnpm-lock.yaml: ") && !said.contains("goes back"), "{said}");
+    assert!(said.contains("upgraded to another major: npm/leaf: 8.1.4 -> 9.3.0\n"), "{said}");
+}

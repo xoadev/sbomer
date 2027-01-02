@@ -287,7 +287,14 @@ fn moved(job: &Job, wait: Wait, network: &mut Network) -> Result<(Vec<PackageRow
             continue;
         };
         let new: BTreeSet<String> = to.numbers.difference(&from.numbers).cloned().collect();
-        let dates = if new.is_empty() { HashMap::new() } else { source.dates(network)? };
+        let lost = left_with_older(from, to);
+        let dates = if new.is_empty() && lost.is_empty() { HashMap::new() } else { source.dates(network)? };
+        // The last net: whoever got it, it can be a fix that somebody has just asked for.
+        if let Some(lost) = lost.iter().find(|lost| Wait::a_week().refuses(dates.get(**lost).copied()).is_some()) {
+            return Err(Stop::Left(format!(
+                "its tool takes {source} {lost} away, and leaves only older ones of its line"
+            )));
+        }
         for version in new.iter().filter(|version| !unwaited(name, version)) {
             if let Some(reason) = Wait::a_week().refuses(dates.get(version).copied()) {
                 return Err(Stop::Left(format!("its tool takes {source} {version}, which {reason}")));
@@ -325,6 +332,17 @@ fn is_direct(from: &Versions, to: &Versions) -> bool {
         return !to.direct.is_empty();
     }
     moves.any(|version| from.direct.contains(version) || to.direct.contains(version))
+}
+
+/// The versions that go away while only older ones of their line are left.
+fn left_with_older<'versions>(from: &'versions Versions, to: &'versions Versions) -> Vec<&'versions String> {
+    let is_left = |gone: &&String| {
+        let Some(gone) = parse(gone) else { return false };
+        let of_its_line =
+            to.numbers.iter().filter_map(|version| parse(version)).filter(|left| line(left) == line(&gone));
+        of_its_line.max().is_some_and(|newest| newest < gone)
+    };
+    from.numbers.difference(&to.numbers).filter(is_left).collect()
 }
 
 /// Whether a version is of a line that was not there.

@@ -325,8 +325,9 @@ version to be a week old without losing what is there. Any other lockfile is lef
   for others; and when who asks moves to a newer version of itself that the lockfile already had,
   which asks for the older one. Both stop it if the repository gets it itself, or if the newer one
   is less than a week old or has no date. So a fix that is older can be lost by an indirect package,
-  and that line is what says it. A package that goes away is not followed to the one that takes its
-  place.
+  and that line is what says it. And whoever got it, one less than a week old, or with no date, is
+  never lost for an older one of its line: the lockfile is left. One that is older and is lost
+  because who asked for it changed too is not seen.
 - **A package that `sbomer.yaml` names too** does not move, neither in one place nor in the other.
 
 Each package that moves has its line, and the others are counted. One that goes to a major that the
