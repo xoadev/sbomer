@@ -16,6 +16,48 @@ use time::{Duration, OffsetDateTime};
 
 const MINIMUM_AGE: Duration = Duration::days(7);
 
+/// How long a version has to be out before it is taken.
+#[derive(Clone, Copy)]
+pub struct Wait {
+    now: OffsetDateTime,
+    minimum_age: Duration,
+}
+
+impl Wait {
+    pub fn a_week() -> Self {
+        Wait { now: OffsetDateTime::now_utc(), minimum_age: MINIMUM_AGE }
+    }
+
+    pub fn none() -> Self {
+        Wait { minimum_age: Duration::ZERO, ..Wait::a_week() }
+    }
+
+    pub fn is_none(&self) -> bool {
+        self.minimum_age.is_zero()
+    }
+
+    /// Why a version is not taken, as the end of a sentence.
+    pub fn refuses(&self, published: Option<OffsetDateTime>) -> Option<String> {
+        match published {
+            None => Some("has no date in its registry".to_owned()),
+            Some(published) if self.now - published < self.minimum_age => {
+                Some(format!("is from {}, less than a week ago", published.date()))
+            }
+            Some(_) => None,
+        }
+    }
+
+    /// To follow a version.
+    pub fn age(&self, published: Option<OffsetDateTime>) -> String {
+        let Some(published) = published else { return "of an unknown date".to_owned() };
+        match (self.now - published).whole_days() {
+            0 => format!("from {}, less than a day ago", published.date()),
+            1 => format!("from {}, 1 day ago", published.date()),
+            days => format!("from {}, {days} days ago", published.date()),
+        }
+    }
+}
+
 /// Names without a type whose source sbomer knows. One is here only if its registry has all its releases, with their
 /// dates.
 const KNOWN: [(&str, Registry, &str); 11] = [
@@ -193,8 +235,12 @@ fn in_pypi(name: &str) -> String {
 
 /// What is said of a version when it is asked for.
 pub enum Answer {
-    /// It can be taken, with the digest of an image.
-    Yes(Option<String>),
+    /// It can be taken.
+    Yes {
+        /// Of an image.
+        digest: Option<String>,
+        published: Option<OffsetDateTime>,
+    },
     /// Why it is left, as the end of a sentence.
     No(String),
 }
@@ -223,13 +269,28 @@ impl Offer {
         }
     }
 
-    pub fn ask(&self, number: &Number, now: OffsetDateTime, network: &mut Network) -> Result<Answer, String> {
+    /// The newest release and why it would be refused, or the newest that would not. Not of an image.
+    pub fn newest(&self, wait: Wait) -> [Option<(&Number, Option<String>)>; 2] {
+        let releases = if let Offer::Releases(releases) = self { releases.as_slice() } else { &[] };
+        let with_refusal = || releases.iter().map(|release| (&release.number, wait.refuses(release.published)));
+        let newest = |releases: &mut dyn Iterator<Item = _>| releases.max_by_key(|(number, _): &(&Number, _)| *number);
+        [newest(&mut with_refusal().filter(|(_, refusal)| refusal.is_none())), newest(&mut with_refusal())]
+    }
+
+    /// When a release was, if it is one that can be taken.
+    pub fn published(&self, version: &str) -> Option<OffsetDateTime> {
+        let Offer::Releases(releases) = self else { return None };
+        releases.iter().find(|release| release.number.as_str() == version)?.published
+    }
+
+    pub fn ask(&self, number: &Number, wait: Wait, network: &mut Network) -> Result<Answer, String> {
         match self {
             Offer::Releases(releases) => {
                 let Some(release) = releases.iter().find(|release| release.number == *number) else {
                     return Ok(Answer::No("is not in all its sources".to_owned()));
                 };
-                Ok(too_new(release.published, now).map_or(Answer::Yes(None), Answer::No))
+                let yes = Answer::Yes { digest: None, published: release.published };
+                Ok(wait.refuses(release.published).map_or(yes, Answer::No))
             }
             Offer::Tags { repository, tags, prefixes, suffix } => {
                 let mut names = prefixes.iter().map(|prefix| format!("{prefix}{number}{suffix}"));
@@ -237,19 +298,10 @@ impl Offer {
                     return Ok(Answer::No(format!("has no image {repository}:{}{number}{suffix}", prefixes[0])));
                 };
                 let Pushed { digest, published } = pushed(repository, &tag, network)?;
-                Ok(too_new(published, now).map_or(Answer::Yes(Some(digest)), Answer::No))
+                let refused = wait.refuses(published);
+                Ok(refused.map_or(Answer::Yes { digest: Some(digest), published }, Answer::No))
             }
         }
-    }
-}
-
-fn too_new(published: Option<OffsetDateTime>, now: OffsetDateTime) -> Option<String> {
-    match published {
-        None => Some("has no date in its registry".to_owned()),
-        Some(published) if now - published < MINIMUM_AGE => {
-            Some(format!("is from {}, less than a week ago", published.date()))
-        }
-        Some(_) => None,
     }
 }
 

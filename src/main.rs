@@ -20,6 +20,7 @@ mod reference;
 mod registry;
 mod sbom;
 mod shell;
+mod tool;
 mod tracked;
 mod upgrade;
 
@@ -80,9 +81,9 @@ enum Command {
         #[arg(long, value_name = "FILE")]
         built_with: Vec<PathBuf>,
     },
-    /// Move the versions to newer ones, in every place at once. It asks their registries, with curl
+    /// Move the versions to newer ones, in every place at once, and the packages of the lockfiles
     Upgrade {
-        /// Only these, by their name in sbomer.yaml
+        /// Only these, by their name in sbomer.yaml or by their type and name in a lockfile: npm/leaflet
         #[arg(value_name = "NAME")]
         names: Vec<String>,
         #[command(flatten)]
@@ -93,6 +94,9 @@ enum Command {
         /// Stay in the major version that there is
         #[arg(long)]
         no_major: bool,
+        /// Take what is out now, without waiting for it to be a week old: for a security fix
+        #[arg(long, requires = "names")]
+        now: bool,
     },
 }
 
@@ -148,11 +152,11 @@ fn run(command: &Command) -> Result<Outcome, String> {
             component_version.as_deref(),
             &sbom::Files { add, built_with },
         ),
-        Command::Upgrade { names, common, dry_run, no_major } => upgrade::run(
+        Command::Upgrade { names, common, dry_run, no_major, now } => upgrade::run(
             &common.root,
             &read_config(&common.root)?,
             names,
-            &upgrade::Options { dry_run: *dry_run, no_major: *no_major, json: common.json },
+            &upgrade::Options { dry_run: *dry_run, no_major: *no_major, now: *now, json: common.json },
         ),
     }
 }

@@ -1,6 +1,11 @@
-//! Moves the versions that have a name to newer ones. Each name ends in one line of the output, moved or not, and moves in
+//! Moves the versions that have a name, and the packages of the lockfiles, to newer ones. Each name ends in one line of the output, moved or not, and moves in
 //! every place or in none.
 
+mod cargo;
+mod lockfile;
+mod pnpm;
+
+use self::lockfile::{Job, LockfileRow};
 use crate::check::{comparable, is_pinned, unique};
 use crate::config::{Config, FILE, Reference, Target};
 use crate::dockerfile::{self, Image};
@@ -10,8 +15,8 @@ use crate::package::{self, Packages};
 use crate::pattern::pattern;
 use crate::problem::Problem;
 use crate::reference::{self, Position, Version};
-use crate::registry::{Answer, Offer, Registry, Source, Stop};
-use crate::{JSON_FORMAT, Outcome, action, lockfile};
+use crate::registry::{Answer, Offer, Registry, Source, Stop, Wait};
+use crate::{JSON_FORMAT, Outcome, action};
 use indexmap::{IndexMap, IndexSet};
 use regex::Regex;
 use serde::Serialize;
@@ -25,17 +30,30 @@ use time::OffsetDateTime;
 pub struct Options {
     pub dry_run: bool,
     pub no_major: bool,
+    /// Without waiting for a version to be a week old.
+    pub now: bool,
     pub json: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
-enum Status {
+pub enum Status {
     Upgraded,
     UpToDate,
     /// On purpose: nobody knows a newer one, or something says to wait.
     Left,
     Failed,
+}
+
+impl fmt::Display for Status {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Status::Upgraded => "upgraded",
+            Status::UpToDate => "up to date",
+            Status::Left => "left",
+            Status::Failed => "failed",
+        })
+    }
 }
 
 /// What is said of a name.
@@ -63,33 +81,40 @@ struct Place {
 pub fn run(root: &Path, config: &Config, names: &[String], options: &Options) -> Result<Outcome, String> {
     let all: IndexSet<&str> =
         config.references().filter(|reference| is_version(reference)).map(Reference::name).collect();
-    if let Some(unknown) = names.iter().find(|name| !all.contains(name.as_str())) {
-        return Err(format!("{FILE} has no version named `{unknown}`, only {}", Vec::from_iter(all).join(", ")));
+    let repository = Repository::read(root, config);
+    for name in names.iter().filter(|name| !all.contains(name.as_str())) {
+        if !repository.lockfiles.iter().any(|locked| locked.names(name)) {
+            let all = Vec::from_iter(all).join(", ");
+            return Err(format!("{FILE} has no version named `{name}`, only {all}, nor does a lockfile have it"));
+        }
     }
-    let mut upgrade = Upgrade {
-        network: Network::new()?,
-        now: OffsetDateTime::now_utc(),
-        no_major: options.no_major,
-        repository: Repository::read(root, config),
-        edits: BTreeMap::new(),
-    };
+    let wait = if options.now { Wait::none() } else { Wait::a_week() };
+    let mut upgrade =
+        Upgrade { network: Network::new()?, wait, no_major: options.no_major, repository, edits: BTreeMap::new() };
     let mut rows = Vec::new();
     for name in all.into_iter().filter(|name| names.is_empty() || names.iter().any(|wanted| wanted == name)) {
         rows.push(upgrade.row(name));
     }
     rows.extend(upgrade.repository.broken_lockfiles());
+    let mut network = std::mem::take(&mut upgrade.network);
+    let (lockfiles, new) = upgrade.lockfiles(&mut network, root, names);
     if !options.dry_run {
-        write(&upgrade.changed())?;
+        let mut changed = upgrade.changed();
+        changed.extend(new);
+        write(&changed)?;
     }
     let stdout = if options.json {
-        let document = json!({ "format": JSON_FORMAT, "names": rows });
+        let document = json!({ "format": JSON_FORMAT, "names": rows, "lockfiles": lockfiles });
         serde_json::to_string_pretty(&document).expect("the rows are only text and numbers") + "\n"
     } else {
-        rows.iter().map(|row| format!("{row}\n")).collect()
+        let rows = rows.iter().map(|row| format!("{row}\n"));
+        rows.chain(lockfiles.iter().map(|lockfile| format!("{lockfile}\n"))).collect()
     };
     let stderr =
         if options.dry_run { "sbomer: nothing is written, because of --dry-run\n".to_owned() } else { String::new() };
-    Ok(Outcome { stdout, stderr, problems: rows.iter().any(|row| row.status == Status::Failed) })
+    let statuses = rows.iter().map(|row| row.status).chain(lockfiles.iter().map(|lockfile| lockfile.status));
+    let problems = statuses.into_iter().any(|status| status == Status::Failed);
+    Ok(Outcome { stdout, stderr, problems })
 }
 
 fn is_version(reference: &Reference) -> bool {
@@ -141,12 +166,32 @@ struct Repository<'config> {
 
 struct Locked<'config> {
     file: &'config str,
+    path: PathBuf,
     packages: LockedPackages,
 }
 
+impl Locked<'_> {
+    /// The name of a package without its type, when it is one of those that this lockfile can have and sbomer moves.
+    fn package<'name>(&self, name: &'name str) -> Option<&'name str> {
+        let (kind, package) = package::typed(name).ok()??;
+        (lockfile::registry(self.file)?.kind() == kind).then_some(package)
+    }
+
+    fn names(&self, name: &str) -> bool {
+        let LockedPackages::Known { purls, .. } = &self.packages else { return false };
+        let purl = self
+            .package(name)
+            .and_then(|package| package::purl(lockfile::registry(self.file)?.kind(), package, None, &[]).ok());
+        purl.is_some_and(|purl| purls.contains(&purl.to_lowercase()))
+    }
+}
+
 enum LockedPackages {
-    /// By their purls without their version, in lower case.
-    Known(BTreeSet<String>),
+    Known {
+        text: String,
+        /// Without their version, in lower case.
+        purls: BTreeSet<String>,
+    },
     /// The text of one that sbomer cannot read.
     Text(String),
     /// One that is not even text.
@@ -167,7 +212,11 @@ impl<'config> Repository<'config> {
         let path = reference::inside(root, &reference.file)?;
         if let Target::Lockfile = reference.target {
             let bytes = std::fs::read(&path).map_err(|error| format!("cannot read the file: {error}"))?;
-            self.lockfiles.push(Locked { file: &reference.file, packages: locked_packages(&reference.file, bytes) });
+            // Two components can have the same one.
+            if !self.lockfiles.iter().any(|locked| locked.path == path) {
+                let packages = locked_packages(&reference.file, bytes);
+                self.lockfiles.push(Locked { file: &reference.file, path: path.clone(), packages });
+            }
             return Ok((path, Vec::new()));
         }
         let text = reference::read_file(root, &reference.file)?;
@@ -216,18 +265,29 @@ impl<'config> Repository<'config> {
         others.find(overlaps).map(|reading| reading.reference.name())
     }
 
+    /// The packages that `sbomer.yaml` names too, with their type.
+    fn held(&self) -> BTreeSet<String> {
+        let names = self.readings.iter().map(|reading| reading.reference).filter(|reference| is_version(reference));
+        let sources = names.filter_map(|reference| {
+            let name = reference.name();
+            let typed = || package::typed(name).ok()?.and_then(|(kind, package)| Source::of(kind, package)?.ok());
+            self.config.sources.get(name).cloned().or_else(typed).or_else(|| Source::known(name))
+        });
+        sources.map(|source| source.to_string()).collect()
+    }
+
     /// Why the package of a source cannot move without a lockfile.
     fn lock(&self, source: &Source) -> Result<Option<String>, String> {
         if !matches!(source.registry, Registry::Npm | Registry::Cargo | Registry::PyPi) {
             return Ok(None);
         }
         let purl = package::purl(source.registry.kind(), &source.package, None, &[])?.to_lowercase();
-        let reason = self.lockfiles.iter().find_map(|Locked { file, packages }| {
+        let reason = self.lockfiles.iter().find_map(|Locked { file, packages, .. }| {
             let may_have_it = match packages {
-                LockedPackages::Known(packages) if packages.contains(&purl) => {
+                LockedPackages::Known { purls, .. } if purls.contains(&purl) => {
                     return Some(format!("{source} is also in {file}, which has to move with it"));
                 }
-                LockedPackages::Known(_) => false,
+                LockedPackages::Known { .. } => false,
                 LockedPackages::Text(text) => source.is_named_in(text),
                 // Bun's old one, which only has packages of npm.
                 LockedPackages::Unknown => source.registry == Registry::Npm || !file.ends_with("bun.lockb"),
@@ -241,10 +301,11 @@ impl<'config> Repository<'config> {
 fn locked_packages(file: &str, bytes: Vec<u8>) -> LockedPackages {
     let Ok(text) = String::from_utf8(bytes) else { return LockedPackages::Unknown };
     let mut packages = Packages::default();
-    match lockfile::read(file, &text, &HashMap::new(), &mut packages) {
-        Ok(()) => LockedPackages::Known(
-            packages.iter().map(|package| without_version(&package.purl).to_lowercase()).collect(),
-        ),
+    match crate::lockfile::read(file, &text, &HashMap::new(), &mut packages) {
+        Ok(()) => {
+            let purls = packages.iter().map(|package| without_version(&package.purl).to_lowercase()).collect();
+            LockedPackages::Known { text, purls }
+        }
         Err(_) => LockedPackages::Text(text),
     }
 }
@@ -390,7 +451,7 @@ type Edits = BTreeMap<usize, (usize, String)>;
 
 struct Upgrade<'config> {
     network: Network,
-    now: OffsetDateTime,
+    wait: Wait,
     no_major: bool,
     repository: Repository<'config>,
     /// What has been decided for each file.
@@ -412,11 +473,11 @@ impl Upgrade<'_> {
     }
 
     fn upgrade(&mut self, name: &str) -> Result<Row, Stop> {
-        let Upgrade { network, now, no_major, repository, edits } = self;
+        let Upgrade { network, wait, no_major, repository, edits } = self;
         let spots = spots(repository, name)?;
         let current: BTreeSet<&Number> = spots.iter().map(|spot| &spot.written.number).collect();
         let asked = ask(repository, name, &spots, network)?;
-        let (chosen, reason) = choose(&current, &asked, *no_major, *now, network)?;
+        let (chosen, reason) = choose(&current, &asked, *no_major, *wait, network)?;
         let Some(chosen) = chosen else {
             return match reason {
                 Some(reason) => Err(Stop::Left(reason)),
@@ -444,6 +505,64 @@ impl Upgrade<'_> {
             places,
             ..Row::new(name, Status::Upgraded, Vec::new(), reason)
         })
+    }
+
+    /// What happens to each lockfile, and the new text of those that change.
+    fn lockfiles<'upgrade>(
+        &'upgrade self,
+        network: &mut Network,
+        root: &Path,
+        names: &[String],
+    ) -> (Vec<LockfileRow>, Vec<(&'upgrade Path, &'upgrade str, String)>) {
+        let changed = self.changed_files();
+        let held = self.repository.held();
+        let Upgrade { wait, repository, .. } = self;
+        let (mut rows, mut new) = (Vec::new(), Vec::new());
+        for locked in repository
+            .lockfiles
+            .iter()
+            .filter(|locked| names.is_empty() || names.iter().any(|name| locked.names(name) && !held.contains(name)))
+        {
+            let LockedPackages::Known { text, .. } = &locked.packages else {
+                let reason = "sbomer cannot read it".to_owned();
+                rows.push(LockfileRow::still(locked.file, Status::Left, 0, reason));
+                continue;
+            };
+            let before = match lockfile::read(locked.file, text) {
+                Ok(contents) => contents.versions,
+                Err(Stop::Left(reason) | Stop::Failed(reason)) => {
+                    rows.push(LockfileRow::still(locked.file, Status::Left, 0, reason));
+                    continue;
+                }
+            };
+            let packages = |names: &mut dyn Iterator<Item = &String>| {
+                names.filter_map(|name| locked.package(name)).map(str::to_owned).collect::<BTreeSet<_>>()
+            };
+            let job = Job {
+                root,
+                file: locked.file,
+                text,
+                before: &before,
+                names: &packages(&mut names.iter()),
+                held: &packages(&mut held.iter()),
+                now: wait.is_none(),
+                changed: &changed,
+            };
+            let (row, text_of_it) = lockfile::upgrade(&job, *wait, network);
+            rows.push(row);
+            new.extend(text_of_it.map(|new| (locked.path.as_path(), text.as_str(), new)));
+        }
+        (rows, new)
+    }
+
+    /// The new text of each file that changes, by every name that a reference gives it.
+    fn changed_files(&self) -> HashMap<String, String> {
+        let readings = self.repository.readings.iter().filter_map(|Reading { reference, read }| {
+            let (path, _) = read.as_ref().ok()?;
+            let edits = self.edits.get(path)?;
+            Some((reference.file.clone(), edited(&self.repository.files[path].text, edits)))
+        });
+        readings.collect()
     }
 
     /// Each file that changes, as it is and as it has to be.
@@ -558,7 +677,7 @@ fn choose<'read>(
     current: &BTreeSet<&Number>,
     asked: &[Asked<'read>],
     no_major: bool,
-    now: OffsetDateTime,
+    wait: Wait,
     network: &mut Network,
 ) -> Result<(Option<Chosen<'read>>, Option<String>), Stop> {
     let newest_here = *current.last().expect("a name has one place at least");
@@ -584,8 +703,14 @@ fn choose<'read>(
         } else if no_major && current.iter().any(|current| number.is_major_from(current)) {
             "is another major version".to_owned()
         } else {
-            match ask_all(number, asked, now, network)? {
-                Ok(digests) => return Ok((Some(Chosen { number: number.clone(), digests }), reason)),
+            match ask_all(number, asked, wait, network)? {
+                Ok((digests, published)) => {
+                    // Without the wait, its age is said.
+                    let age = wait.is_none().then(|| format!("{number} is {}", wait.age(published)));
+                    let reason = [age, reason].into_iter().flatten().collect::<Vec<_>>().join("; ");
+                    let chosen = Chosen { number: number.clone(), digests };
+                    return Ok((Some(chosen), Some(reason).filter(|reason| !reason.is_empty())));
+                }
                 Err(refused) => refused,
             }
         };
@@ -597,21 +722,25 @@ fn choose<'read>(
     Ok((None, reason))
 }
 
-/// The digest of each image at a version, or why one of the sources refuses it.
+/// The digest of each image at a version and the last date of all its sources, or why one of the sources refuses it.
 fn ask_all<'read>(
     number: &Number,
     asked: &[Asked<'read>],
-    now: OffsetDateTime,
+    wait: Wait,
     network: &mut Network,
-) -> Result<Result<Digests<'read>, String>, String> {
+) -> Result<Result<(Digests<'read>, Option<OffsetDateTime>), String>, String> {
     let mut digests = Vec::new();
+    let mut last = None;
     for Asked { offer, tag, .. } in asked {
-        match offer.ask(number, now, network)? {
-            Answer::Yes(digest) => digests.extend(tag.zip(digest)),
+        match offer.ask(number, wait, network)? {
+            Answer::Yes { digest, published } => {
+                digests.extend(tag.zip(digest));
+                last = last.max(published);
+            }
             Answer::No(refused) => return Ok(Err(refused)),
         }
     }
-    Ok(Ok(digests))
+    Ok(Ok((digests, last)))
 }
 
 impl Chosen<'_> {
@@ -685,14 +814,8 @@ impl Row {
 
 impl fmt::Display for Row {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let status = match self.status {
-            Status::Upgraded if self.major => "upgraded to another major",
-            Status::Upgraded => "upgraded",
-            Status::UpToDate => "up to date",
-            Status::Left => "left",
-            Status::Failed => "failed",
-        };
-        write!(formatter, "{status}: {}", self.name)?;
+        let major = if self.major { " to another major" } else { "" };
+        write!(formatter, "{}{major}: {}", self.status, self.name)?;
         if !self.from.is_empty() {
             write!(formatter, ": {}", self.from.join(", "))?;
         }

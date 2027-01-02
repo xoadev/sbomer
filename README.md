@@ -262,7 +262,7 @@ sbomer upgrade --no-major
 sbomer upgrade node
 ```
 
-`upgrade` moves the versions that have a name, and not yet the packages of a lockfile. It asks the
+`upgrade` moves the versions that have a name and the packages of the lockfiles. It asks the
 registries with [`curl`](https://curl.se), which has to be in the `PATH`, without its configuration
 nor any credential. Each name ends in one line: upgraded, up to date, left or failed, with the
 reason. `--dry-run` says the same and writes nothing.
@@ -309,6 +309,43 @@ has to be written again, with `flutter pub get` or `dart pub get`.
 Only the bytes of each version change, and a file that cannot be written leaves all as they were, as
 does one that changes while the registries are asked. GitHub answers a limited number of questions
 an hour to each address, one per name: when it refuses, the name fails and can be tried later.
+
+### The packages of a lockfile
+
+`upgrade` also moves what `pnpm-lock.yaml` and `Cargo.lock` have, with their own tool, which has to
+be in the `PATH`: pnpm 10.16 or later, or Cargo 1.100 or later, the first ones that can wait for a
+version to be a week old. Any other lockfile is left.
+
+- **Indirect packages, and those asked for with a range**, go to the newest version that what asks
+  for them allows. No manifest changes, so one asked for with an exact version stays.
+- **What is there and is not a week old yet stays**, and does not stop the others.
+- **A package that `sbomer.yaml` names too** does not move, neither in one place nor in the other.
+
+Each package that moves has its line, and the others are counted. With `--json`, they are in
+`lockfiles`. A package is named by its type and its name, and then it says why it does not move:
+
+```sh
+sbomer upgrade npm/leaflet
+sbomer upgrade --now cargo/time
+```
+
+`--now` takes what is out without waiting a week, for a security fix, and only with names, which can
+also be those of `sbomer.yaml`. It says how old each version is. What a package needs and the
+lockfile did not have can be as new, in Cargo. pnpm can refuse to install something so young until
+it is in its `minimumReleaseAgeExclude`.
+
+The tool works in a temporary copy, and its result is only taken if the tool itself accepts it
+afterwards: when it fails or is not installed, the lockfile stays as it was and the exit code is 1.
+Nothing is installed, and no code of a package nor of the repository is run. So the copy only has
+the manifests, without their scripts, and the settings that are known to be harmless, and the tool
+gets no credentials. A lockfile is left when that is not enough:
+
+- pnpm's settings have one that sbomer does not know, a registry or a `configDependencies`, or the
+  lockfile was made with a `.pnpmfile.cjs`.
+- `packageManager` is not an exact version of pnpm, or the toolchain of Rust is not a version or a
+  channel.
+- Cargo's configuration has something that changes where packages come from.
+- A package comes from git, from an address or from another registry.
 
 ### Options
 

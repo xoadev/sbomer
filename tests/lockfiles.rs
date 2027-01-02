@@ -1,0 +1,344 @@
+mod common;
+
+use common::registries::{Registries, real};
+use common::{git, repository, text};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use tempfile::TempDir;
+
+const TOOLCHAIN: &str = include_str!("../rust-toolchain.toml");
+
+const BOTH: &str = "components:\n  web:\n    - web/pnpm-lock.yaml\n  api:\n    - api/Cargo.lock\n";
+
+const PACKAGE: &str = r#"{
+  "name": "web",
+  "private": true,
+  "scripts": { "pnpm:devPreinstall": "touch ../ran", "preinstall": "touch ../ran" },
+  "dependencies": { "middle": "1.0.0", "ranged": "^1.0.0" }
+}
+"#;
+
+const MANIFEST: &str = "[package]\nname = \"api\"\nversion = \"0.1.0\"\nedition = \"2024\"\nbuild = \"build.rs\"\n\n\
+                        [dependencies]\nmiddle = \"=1.0.0\"\nranged = \"1.0.0\"\n";
+
+/// The versions of `middle`, `leaf` and `ranged`, which are the same in both registries. `middle` asks for a range of
+/// `leaf`, and only an exact version of it is asked for.
+fn registries(newer: bool) -> Registries {
+    let registries = Registries::new();
+    let middle = [(("1.0.0", Some(99)), &[("leaf", "^1.0.0")][..]), (("1.1.0", Some(50)), &[("leaf", "^2.0.0")])];
+    let leaf = [
+        (("1.0.0", Some(99)), &[][..]),
+        (("1.2.0", Some(9)), &[]),
+        (("1.3.0", Some(2)), &[]),
+        (("2.0.0", Some(50)), &[]),
+    ];
+    let ranged = [(("1.0.0", Some(99)), &[][..]), (("1.4.0", Some(9)), &[("new", "^1.0.0")])];
+    let new = [(("1.0.0", Some(99)), &[][..])];
+    let first = |count: usize| if newer { count } else { 1 };
+    for (name, releases) in
+        [("middle", &middle[..first(2)]), ("leaf", &leaf[..first(4)]), ("ranged", &ranged[..first(2)]), ("new", &new)]
+    {
+        registries.npm_package(name, releases);
+        registries.crates_io(name, releases);
+    }
+    registries
+}
+
+/// A project of pnpm and one of Cargo, with the lockfiles of when there was only the first version of each package.
+fn project(more: &[(&str, &str)]) -> TempDir {
+    let build = "fn main() { std::fs::write(\"../ran\", \"\").unwrap(); }\n";
+    let root = repository(&[
+        ("sbomer.yaml", BOTH),
+        ("rust-toolchain.toml", TOOLCHAIN),
+        ("web/package.json", PACKAGE),
+        ("api/Cargo.toml", MANIFEST),
+        ("api/build.rs", build),
+        ("api/src/main.rs", "fn main() {}\n"),
+    ]);
+    let old = registries(false);
+    let web = old.run(&root.path().join("web"), "pnpm", &["install", "--lockfile-only", "--ignore-scripts"]);
+    assert!(web.status.success(), "{}{}", text(&web.stdout), text(&web.stderr));
+    let api = old.run(&root.path().join("api"), "cargo", &["generate-lockfile"]);
+    assert!(api.status.success(), "{}", text(&api.stderr));
+    for (file, text) in more {
+        let path = root.path().join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    track(root.path());
+    root
+}
+
+fn track(root: &Path) {
+    git(root, &["init", "--quiet"]);
+    git(root, &["add", "--all", "."]);
+}
+
+fn lockfiles(root: &TempDir) -> [String; 2] {
+    ["web/pnpm-lock.yaml", "api/Cargo.lock"].map(|file| std::fs::read_to_string(root.path().join(file)).unwrap())
+}
+
+fn rows(output: &Output) -> Vec<Value> {
+    let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+    document["lockfiles"].as_array().unwrap().clone()
+}
+
+/// Each lockfile's tool takes it as it is.
+fn assert_accepted(registries: &Registries, root: &TempDir) {
+    let web = root.path().join("web");
+    let frozen =
+        ["install", "--frozen-lockfile", "--lockfile-only", "--ignore-scripts", "--config.minimumReleaseAge=0"];
+    let pnpm = registries.run(&web, "pnpm", &frozen);
+    assert!(pnpm.status.success(), "{}{}", text(&pnpm.stdout), text(&pnpm.stderr));
+    let cargo = registries.run(&root.path().join("api"), "cargo", &["update", "--workspace", "--locked"]);
+    assert!(cargo.status.success(), "{}", text(&cargo.stderr));
+}
+
+#[test]
+fn indirect_packages_and_ranges_move_to_what_is_a_week_old() {
+    let (root, registries) = (project(&[]), registries(true));
+    let before = lockfiles(&root);
+    let dry = registries.sbomer("upgrade", root.path(), &["--dry-run"]);
+    assert_eq!(lockfiles(&root), before);
+    let output = registries.sbomer("upgrade", root.path(), &[]);
+    let packages = |kind: &str| {
+        format!(
+            "  upgraded: {kind}/leaf: 1.0.0 -> 1.2.0\n  added: {kind}/new: 1.0.0\n  \
+             upgraded: {kind}/ranged: 1.0.0 -> 1.4.0 (direct)\n"
+        )
+    };
+    let expected = format!(
+        "upgraded: web/pnpm-lock.yaml: 1 package stays as it is\n{}upgraded: api/Cargo.lock: 1 package stays as it is\n{}",
+        packages("npm"),
+        packages("cargo")
+    );
+    assert_eq!((text(&output.stdout), output.status.code()), (expected.as_str(), Some(0)), "{}", text(&output.stderr));
+    assert_eq!((dry.stdout, dry.status), (output.stdout, output.status));
+    assert_accepted(&registries, &root);
+    let manifests = ["web/package.json", "api/Cargo.toml"].map(|file| std::fs::read_to_string(root.path().join(file)));
+    assert_eq!(manifests.map(Result::unwrap), [PACKAGE, MANIFEST]);
+    assert!(!root.path().join("web/node_modules").exists() && !root.path().join("ran").exists());
+    let again = registries.sbomer("upgrade", root.path(), &[]);
+    assert_eq!(text(&again.stdout).matches("up to date: ").count(), 2, "{}", text(&again.stdout));
+}
+
+#[test]
+fn without_the_wait_only_what_is_named_moves_and_its_age_is_said() {
+    let (root, registries) = (project(&[]), registries(true));
+    let output = registries.sbomer("upgrade", root.path(), &["--now", "npm/leaf", "cargo/leaf"]);
+    for kind in ["npm", "cargo"] {
+        let line = format!("  upgraded: {kind}/leaf: 1.0.0 -> 1.3.0: 1.3.0 is from ");
+        assert!(text(&output.stdout).contains(&line), "{}{}", text(&output.stdout), text(&output.stderr));
+    }
+    assert_eq!(text(&output.stdout).matches(", 2 days ago").count(), 2);
+    assert!(!text(&output.stdout).contains("ranged"));
+    assert_accepted(&registries, &root);
+
+    // What is younger than a week stays, and does not stop the others.
+    let output = registries.sbomer("upgrade", root.path(), &[]);
+    let said = text(&output.stdout);
+    assert_eq!((said.matches("/ranged: 1.0.0 -> 1.4.0").count(), said.contains("leaf")), (2, false), "{said}");
+    assert!(lockfiles(&root).iter().all(|lockfile| lockfile.contains("1.3.0")));
+    assert_accepted(&registries, &root);
+
+    let output = registries.sbomer("upgrade", root.path(), &["--now"]);
+    assert_eq!(output.status.code(), Some(2));
+}
+
+#[test]
+fn a_package_that_is_named_and_does_not_move_says_why() {
+    let (root, registries) = (project(&[]), registries(true));
+    let output = registries.sbomer("upgrade", root.path(), &["npm/middle", "cargo/middle"]);
+    for kind in ["npm", "cargo"] {
+        let line = format!("  left: {kind}/middle: 1.0.0: 1.1.0 is out, and not in what is asked for by ");
+        assert!(text(&output.stdout).contains(&line), "{}", text(&output.stdout));
+    }
+    registries.sbomer("upgrade", root.path(), &[]);
+    let output = registries.sbomer("upgrade", root.path(), &["cargo/new"]);
+    assert!(text(&output.stdout).contains("  up to date: cargo/new: 1.0.0"), "{}", text(&output.stdout));
+    let output = registries.sbomer("upgrade", root.path(), &["npm/nothing"]);
+    assert!(text(&output.stderr).contains("no version named `npm/nothing`"), "{}", text(&output.stderr));
+}
+
+#[test]
+fn a_package_that_the_configuration_names_too_does_not_move_on_its_own() {
+    let config = format!("{BOTH}    - npm/leaf: a.sh#LEAF\n    - cargo/leaf: a.sh#CRATE\n");
+    let root = project(&[("sbomer.yaml", &config), ("a.sh", "LEAF=1.0.0\nCRATE=1.0.0\n")]);
+    let output = registries(true).sbomer("upgrade", root.path(), &[]);
+    let said = text(&output.stdout);
+    assert_eq!(said.matches("left: npm/leaf: 1.0.0").count(), 1, "{said}");
+    assert_eq!((said.contains("1.2.0"), said.matches("/ranged: 1.0.0 -> 1.4.0").count()), (false, 2), "{said}");
+}
+
+#[test]
+fn a_tool_that_is_missing_or_fails_leaves_its_files_whole_and_the_rest_goes_on() {
+    for (script, reason) in [
+        (None, "pnpm is not installed"),
+        (Some("echo broken >pnpm-lock.yaml; echo 'error: https://u:s3cret@h.example' >&2; exit 1\n"), "pnpm fails: "),
+        (Some("[ $1 = --version ] && echo 10.15.0\n"), "its pnpm is older than"),
+        (Some("[ $1 = --version ] && echo 99.0.0; [ $1 != install ] || exit 1\n"), "pnpm fails: "),
+    ] {
+        let (root, registries) = (project(&[]), registries(true));
+        let before = lockfiles(&root);
+        let output = match script {
+            Some(script) => {
+                registries.tool("pnpm", script);
+                registries.sbomer("upgrade", root.path(), &[])
+            }
+            None => without(&registries, root.path(), "pnpm"),
+        };
+        let said = text(&output.stdout);
+        assert!(said.contains(&format!("web/pnpm-lock.yaml: {reason}")) && !said.contains("s3cret"), "{said}");
+        assert_eq!(output.status.code(), Some(i32::from(said.contains("failed: web"))), "{said}");
+        let after = lockfiles(&root);
+        assert!(after[0] == before[0] && after[1] != before[1], "{said}");
+    }
+}
+
+/// Runs `upgrade` in a machine where a tool is not installed.
+fn without(registries: &Registries, root: &Path, missing: &str) -> Output {
+    let bin = tempfile::tempdir().unwrap();
+    for tool in ["curl", "cargo", "rustc", "git", "sh", "env"] {
+        let path = registries.path(tool).unwrap_or_else(|| PathBuf::from(real(tool)));
+        std::os::unix::fs::symlink(path, bin.path().join(tool)).unwrap();
+    }
+    assert!(!bin.path().join(missing).exists());
+    let mut sbomer = Command::new(env!("CARGO_BIN_EXE_sbomer"));
+    sbomer.env("PATH", bin.path()).env("NO_PROXY", "*").arg("upgrade").arg("--root").arg(root).output().unwrap()
+}
+
+/// What a pull request can write in the repository, and whether the lockfile is then left or moves without running it.
+/// What would run leaves a file, `ran`.
+#[test]
+fn nothing_that_the_repository_says_is_run() {
+    let evil = "require('fs').writeFileSync(__dirname + '/../ran', ''); module.exports = { hooks: {} }\n";
+    let run = "#!/bin/sh\ntouch \"$(dirname \"$0\")/../ran\"\nexec \"$@\"\n";
+    let package = |more: &str| PACKAGE.replacen('{', &format!("{{ {more},"), 1);
+    let manifest = |more: &str| format!("{MANIFEST}{more}\n");
+    let left = [
+        ("web/pnpm-workspace.yaml", "pnpmfile: evil.cjs\n".to_owned()),
+        ("web/pnpm-workspace.yaml", "globalPnpmfile: evil.cjs\n".to_owned()),
+        ("web/pnpm-workspace.yaml", "configDependencies:\n  leaf: 1.0.0+sha512-AQI=\n".to_owned()),
+        ("web/pnpm-workspace.yaml", "scriptShell: ./evil.sh\n".to_owned()),
+        ("web/pnpm-workspace.yaml", "overrides:\n  leaf: git+file:///evil\n".to_owned()),
+        ("web/pnpm-workspace.yaml", "packages: [.]\n\"pnpmf\\u0069le\": evil.cjs\n".to_owned()),
+        ("pnpm-workspace.yaml", "pnpmfile: web/evil.cjs\n".to_owned()),
+        ("web/.npmrc", "pnpmfile=evil.cjs\n".to_owned()),
+        ("web/.npmrc", "global-pnpmfile = evil.cjs\n".to_owned()),
+        ("web/.npmrc", "//registry.npmjs.org/:tokenHelper=/evil.sh\n".to_owned()),
+        ("web/.npmrc", "registry=https://h.example/\n".to_owned()),
+        ("web/package.json", package("\"packageManager\": \"pnpm@https://h.example/evil.tgz\"")),
+        ("web/package.json", package("\"packageManager\": \"pnpm@latest\"")),
+        ("web/package.json", package("\"devEngines\": {\"packageManager\": {\"name\": \"evil\"}}")),
+        ("web/package.json", package("\"optionalDependencies\": {\"evil\": \"git+file:///evil\"}")),
+        ("web/package.json", package("\"optionalDependencies\": {\"evil\": \"acme/evil\"}")),
+        ("web/package.json", package("\"pnpm\": {\"configDependencies\": {\"leaf\": \"1.0.0\"}}")),
+        ("rust-toolchain.toml", "[toolchain]\npath = \"evil\"\n".to_owned()),
+        ("api/rust-toolchain", "../evil\n".to_owned()),
+        ("api/.cargo/config.toml", "[source.crates-io]\nreplace-with = \"evil\"\n".to_owned()),
+        (".cargo/config.toml", "[registries.evil]\nindex = \"https://h.example\"\n".to_owned()),
+        ("api/.cargo/config", "[registry]\nglobal-credential-providers = [\"./evil.sh\"]\n".to_owned()),
+        ("api/Cargo.toml", manifest("evil = { git = \"file:///evil\" }")),
+    ];
+    let moves = [
+        ("web/.pnpmfile.cjs", evil.to_owned()),
+        ("web/.corepack.env", "COREPACK_NPM_REGISTRY=https://h.example\n".to_owned()),
+        ("api/.cargo/config.toml", "[build]\nrustc-wrapper = \"./evil.sh\"\nrustc = \"./evil.sh\"\n".to_owned()),
+        (
+            ".cargo/config.toml",
+            "[net]\ngit-fetch-with-cli = true\n[target.'cfg(all())']\nlinker = \"evil\"\n".to_owned(),
+        ),
+    ];
+    let cases = left.iter().map(|case| (case, true)).chain(moves.iter().map(|case| (case, false)));
+    for ((file, said), is_left) in cases {
+        let root = project(&[("web/evil.cjs", evil), ("api/evil.sh", run), (file, said)]);
+        let evil = root.path().join("api/evil.sh");
+        std::fs::set_permissions(evil, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let registries = registries(true);
+        let before = lockfiles(&root);
+        let output = registries.sbomer("upgrade", root.path(), &["--json"]);
+        assert!(!root.path().join("ran").exists(), "{file}: {said}");
+        let index = usize::from(!(file.starts_with("web") || file.starts_with("pnpm")));
+        let row = &rows(&output)[index];
+        let expected = if is_left { "left" } else { "upgraded" };
+        assert_eq!(row["status"], expected, "{file}: {said}: {row}");
+        assert_eq!(lockfiles(&root)[index] == before[index], is_left, "{file}: {said}");
+        let other = &rows(&output)[1 - index];
+        assert_eq!(other["status"], "upgraded", "{file}: {said}: {other}");
+    }
+}
+
+/// The same files do run when the tool is called in the repository, so the test above would see it.
+#[test]
+fn what_the_repository_says_would_be_run_by_its_tool() {
+    let evil = "require('fs').writeFileSync(__dirname + '/../ran', ''); module.exports = { hooks: {} }\n";
+    let wrapper = "#!/bin/sh\ntouch \"$(dirname \"$0\")/../ran\"\nexec \"$@\"\n";
+    let config = "[build]\nrustc-wrapper = \"./evil.sh\"\n";
+    for (more, folder, tool, arguments) in [
+        (&[("web/.pnpmfile.cjs", evil)][..], "web", "pnpm", &["update", "--lockfile-only"][..]),
+        (&[("api/evil.sh", wrapper), ("api/.cargo/config.toml", config)], "api", "cargo", &["update"]),
+    ] {
+        let root = project(more);
+        for (file, _) in more {
+            let executable = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+            std::fs::set_permissions(root.path().join(file), executable).unwrap();
+        }
+        registries(true).run(&root.path().join(folder), tool, arguments);
+        assert!(root.path().join("ran").exists(), "{tool}");
+    }
+}
+
+#[test]
+fn a_lockfile_with_something_out_of_its_registry_is_left() {
+    for (file, old, new) in [
+        ("web/pnpm-lock.yaml", "lockfileVersion: '9.0'", "lockfileVersion: '9.0'\npnpmfileChecksum: sha256-a"),
+        ("web/pnpm-lock.yaml", "leaf@1.0.0", "leaf@https://codeload.h.example/a/b/tar.gz/0123"),
+        ("web/pnpm-lock.yaml", "importers:\n", "importers:\n\n  ../../out: {}\n"),
+        ("web/pnpm-lock.yaml", "leaf@1.0.0", "--config.pnpmfile=evil@1.0.0"),
+        ("api/Cargo.lock", "registry+https://github.com/rust-lang/crates.io-index", "git+https://h.example/a#0123"),
+    ] {
+        let root = project(&[]);
+        let path = root.path().join(file);
+        let text_of_it = std::fs::read_to_string(&path).unwrap();
+        assert!(text_of_it.contains(old), "{text_of_it}");
+        std::fs::write(&path, text_of_it.replace(old, new)).unwrap();
+        let before = lockfiles(&root);
+        let output = registries(true).sbomer("upgrade", root.path(), &["--json"]);
+        let index = usize::from(file.starts_with("api"));
+        assert_eq!(rows(&output)[index]["status"], "left", "{new}: {}", rows(&output)[index]);
+        assert_eq!(lockfiles(&root)[index], before[index]);
+    }
+}
+
+#[test]
+fn a_tool_gets_no_token() {
+    let (root, registries) = (project(&[]), registries(true));
+    let seen = tempfile::tempdir().unwrap();
+    let seen = seen.path().join("seen");
+    registries.tool("pnpm", &format!("env >'{}'; cat \"$HOME/.npmrc\" >>'{0}'; exit 1\n", seen.display()));
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join(".npmrc"), "//registry.npmjs.org/:_authToken=s3cret\n").unwrap();
+    let mut sbomer = Command::new(env!("CARGO_BIN_EXE_sbomer"));
+    sbomer.env("PATH", registries.search_path()).env("HOME", home.path());
+    for name in ["NPM_TOKEN", "NODE_AUTH_TOKEN", "CARGO_REGISTRY_TOKEN", "GITHUB_TOKEN", "npm_config__auth"] {
+        sbomer.env(name, "s3cret");
+    }
+    sbomer.arg("upgrade").arg("--root").arg(root.path()).output().unwrap();
+    let seen = std::fs::read_to_string(seen).unwrap();
+    assert!(seen.contains("PATH=") && !seen.contains("s3cret"), "{seen}");
+}
+
+#[test]
+fn another_lockfile_is_left_and_said() {
+    let root = repository(&[
+        ("sbomer.yaml", "components:\n  a:\n    - pubspec.lock\n    - go.sum\n"),
+        ("pubspec.lock", "packages: {}\n"),
+        ("go.sum", "a\n"),
+    ]);
+    let output = Registries::new().sbomer("upgrade", root.path(), &[]);
+    assert_eq!(
+        (text(&output.stdout), output.status.code()),
+        ("left: pubspec.lock: sbomer does not move this lockfile yet\nleft: go.sum: sbomer cannot read it\n", Some(0))
+    );
+}
