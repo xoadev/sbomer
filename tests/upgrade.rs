@@ -692,3 +692,23 @@ fn a_package_is_found_in_a_lockfile_whatever_the_form_of_its_name() {
         assert!(text(&output.stdout).starts_with(&format!("left: {name}: ")), "{}", text(&output.stdout));
     }
 }
+
+#[test]
+fn flutter_moves_to_a_version_of_its_stable_channel() {
+    let registries = Registries::new();
+    registries.flutter(&[
+        ("stable", ("3.9.0", Some(2))),
+        ("beta", ("3.8.0", Some(20))),
+        ("stable", ("3.7.0", None)),
+        ("stable", ("3.6.1", Some(9))),
+        ("stable", ("3.5.0", Some(99))),
+    ]);
+    let config = "components:\n  app:\n    - flutter: pubspec.yaml#environment.flutter\n    - flutter: a.sh#FLUTTER\n";
+    let pubspec = "environment:\n  sdk: ^3.5.0\n  flutter: 3.5.0 # why\n";
+    let root = repository(&[("sbomer.yaml", config), ("pubspec.yaml", pubspec), ("a.sh", "FLUTTER=3.5.0\n")]);
+    let output = registries.sbomer("upgrade", root.path(), &[]);
+    let said = text(&output.stdout);
+    assert!(said.starts_with("upgraded: flutter: 3.5.0 -> 3.6.1 in pubspec.yaml:3, a.sh:1 (3.9.0 is from "), "{said}");
+    let expected = [&pubspec.replace("flutter: 3.5.0", "flutter: 3.6.1"), "FLUTTER=3.6.1\n"];
+    assert_eq!(files(root.path(), &["pubspec.yaml", "a.sh"]), expected);
+}

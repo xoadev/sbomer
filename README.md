@@ -303,6 +303,9 @@ What is left as it is:
 - A version written in two ways, `X.04` and `X.4`, in the files or in its registry.
 - Two names, or two references of one, that read the same bytes.
 
+Flutter and Dart decide the version of some packages, so after moving one of them its `pubspec.lock`
+has to be written again, with `flutter pub get` or `dart pub get`.
+
 Only the bytes of each version change, and a file that cannot be written leaves all as they were, as
 does one that changes while the registries are asked. GitHub answers a limited number of questions
 an hour to each address, one per name: when it refuses, the name fails and can be tried later.
