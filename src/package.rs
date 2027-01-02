@@ -126,13 +126,15 @@ impl Package {
     }
 }
 
-/// What a package gets for a name. There is one for each set of its peers.
+/// What a package of a lockfile, or one of the repository, gets for a name. A package has a copy for each set of its peers.
 #[derive(Debug)]
 pub struct Link {
+    /// The copy, by its key in the lockfile.
     pub who: String,
-    /// None for a package of the repository.
-    pub version: Option<String>,
+    /// The purl of its package. None for one of the repository.
+    pub whose: Option<String>,
     pub alias: String,
+    pub gets: String,
     pub purl: String,
 }
 

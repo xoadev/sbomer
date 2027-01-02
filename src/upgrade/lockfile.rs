@@ -1,7 +1,7 @@
 //! Moves the packages of a lockfile with the tool that wrote it. What is said of them comes from comparing the lockfile
 //! before and after, and not from what the tool prints.
 
-use super::back::{self, Back, Link, Weight, line};
+use super::back::{self, Back, Copy, Graph, Weight, line};
 use super::{Status, cargo, pnpm};
 use crate::address::LOCAL;
 use crate::network::Network;
@@ -85,7 +85,7 @@ pub struct Versions {
 pub struct Contents {
     /// By the name of each package.
     pub versions: BTreeMap<String, Versions>,
-    links: Vec<Link>,
+    graph: Graph,
 }
 
 /// What is said of a lockfile.
@@ -186,25 +186,27 @@ pub fn read(file: &str, text: &str) -> Result<Contents, Stop> {
             }
         }
     }
-    let mut links = Vec::new();
-    let mut link = |who: &str, version: Option<&str>, alias: Option<&str>, purl: &String| {
-        let Some(needed) = names.get(purl.as_str()) else { return };
-        links.extend(needed.version.as_deref().and_then(parse).map(|gets| Link {
-            who: who.to_owned(),
-            version: version.and_then(parse),
-            alias: alias.unwrap_or(&needed.name).to_owned(),
-            name: needed.name.clone(),
-            gets,
-        }));
+    let copy = |purl: &str| {
+        let package = names.get(purl)?;
+        Some(Copy { name: package.name.clone(), version: package.version.as_deref().and_then(parse) })
     };
-    for package::Link { who, version, alias, purl } in &packages.links {
-        link(who, version.as_deref(), Some(alias), purl);
+    let mut graph = Graph::default();
+    for package::Link { who, whose, alias, gets, purl } in &packages.links {
+        let asker = whose
+            .as_deref()
+            .map_or_else(|| Some(Copy { name: who.trim_start_matches("./").to_owned(), version: None }), copy);
+        let (Some(asker), Some(got)) = (asker, copy(purl)) else { continue };
+        graph.copies.insert(who.clone(), asker);
+        graph.copies.insert(gets.clone(), got);
+        graph.gets.entry(who.clone()).or_default().push((alias.clone(), gets.clone()));
     }
     for package in packages.iter().filter(|_| packages.links.is_empty()) {
-        let version = package.version.as_deref().filter(|_| !is_own(&package.purl));
-        package.needs.iter().for_each(|purl| link(&package.name, version, None, purl));
+        let own = Copy { name: package.name.clone(), version: None };
+        graph.copies.insert(package.purl.clone(), copy(&package.purl).unwrap_or(own));
+        let got = package.needs.iter().filter_map(|purl| Some((copy(purl)?.name, purl.clone())));
+        graph.gets.insert(package.purl.clone(), got.collect());
     }
-    Ok(Contents { versions, links })
+    Ok(Contents { versions, graph })
 }
 
 fn parse(version: &str) -> Option<Version> {
@@ -212,7 +214,7 @@ fn parse(version: &str) -> Option<Version> {
 }
 
 pub fn steps_back(before: &Contents, after: &Contents) -> BTreeSet<Back> {
-    back::steps_back(&before.links, &after.links)
+    back::steps_back(&before.graph, &after.graph)
 }
 
 /// Works out a lockfile, and says what happens to it and its new text when it changes.

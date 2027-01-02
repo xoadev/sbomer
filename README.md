@@ -319,12 +319,14 @@ version to be a week old without losing what is there. Any other lockfile is lef
 - **Indirect packages, and those asked for with a range**, go to the newest version that what asks
   for them allows. No manifest changes, so one asked for with an exact version stays.
 - **What is there and is not a week old yet stays**, and does not stop the others.
-- **Nothing goes back**: the lockfile is left if somebody gets an older version than before. There
-  is one exception, which has its line, `goes back`, with who gets it: a package, and not the
-  repository, that gets a version that the lockfile already had, while the newer one, or a later one
-  of its line, stays for others. It still stops if the newer one is less than a week old or has no
-  date. So a fix that is older can be lost by an indirect package, and that line is what says it.
-  A package that goes away is not followed to the one that takes its place.
+- **Nothing goes back**: the lockfile is left if somebody that is still there gets an older version
+  than before. Two cases are only said, in a line that starts with `goes back`, with who gets it:
+  when the lockfile already had that version and the newer one, or a later one of its line, stays
+  for others; and when who asks moves to a newer version of itself that the lockfile already had,
+  which asks for the older one. Both stop it if the repository gets it itself, or if the newer one
+  is less than a week old or has no date. So a fix that is older can be lost by an indirect package,
+  and that line is what says it. A package that goes away is not followed to the one that takes its
+  place.
 - **A package that `sbomer.yaml` names too** does not move, neither in one place nor in the other.
 
 Each package that moves has its line, and the others are counted. One that goes to a major that the
