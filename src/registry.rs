@@ -18,9 +18,10 @@ const MINIMUM_AGE: Duration = Duration::days(7);
 
 /// Names without a type whose source sbomer knows. One is here only if its registry has all its releases, with their
 /// dates.
-const KNOWN: [(&str, Registry, &str); 10] = [
+const KNOWN: [(&str, Registry, &str); 11] = [
     ("bun", Registry::GitHub, "oven-sh/bun"),
     ("deno", Registry::GitHub, "denoland/deno"),
+    ("flutter", Registry::Flutter, "flutter"),
     ("gradle", Registry::GitHub, "gradle/gradle"),
     ("node", Registry::GitHub, "nodejs/node"),
     ("npm", Registry::Npm, "npm"),
@@ -43,6 +44,7 @@ static CARGO_NAME: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?-u)^[A-Za-z][\
 static PYPI_NAME: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?-u)^[A-Za-z0-9](?:[\w.-]*[A-Za-z0-9])?$"));
 static GITHUB_NAME: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?-u)^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_][\w.-]*$"));
 static DOCKER_NAME: LazyLock<Regex> = LazyLock::new(|| pattern(r"^[a-z0-9][a-z0-9_.-]*(?:/[a-z0-9][a-z0-9_.-]*)?$"));
+static FLUTTER_NAME: LazyLock<Regex> = LazyLock::new(|| pattern("^flutter$"));
 
 static TAG: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?-u)^\w[\w.-]{0,127}$"));
 static DIGEST: LazyLock<Regex> = LazyLock::new(|| pattern(r"^sha256:[0-9a-f]{64}$"));
@@ -56,6 +58,8 @@ pub enum Registry {
     PyPi,
     GitHub,
     DockerHub,
+    /// It only has Flutter.
+    Flutter,
 }
 
 impl Registry {
@@ -78,6 +82,7 @@ impl Registry {
             Registry::PyPi => "pypi",
             Registry::GitHub => "github",
             Registry::DockerHub => "docker",
+            Registry::Flutter => "flutter",
         }
     }
 
@@ -88,6 +93,7 @@ impl Registry {
             Registry::PyPi => &PYPI_NAME,
             Registry::GitHub => &GITHUB_NAME,
             Registry::DockerHub => &DOCKER_NAME,
+            Registry::Flutter => &FLUTTER_NAME,
         }
     }
 }
@@ -142,6 +148,7 @@ impl Source {
             Registry::Cargo => cargo(package, network)?,
             Registry::PyPi => pypi(package, network)?,
             Registry::GitHub => github(package, network)?,
+            Registry::Flutter => flutter(network)?,
             Registry::DockerHub => return Offer::of_image(package, vec!["", "v"], "", network),
         }))
     }
@@ -348,6 +355,27 @@ fn github(repository: &str, network: &mut Network) -> Result<Vec<Release>, Strin
         let tag = release.tag_name.strip_prefix(&prefix).unwrap_or(&release.tag_name);
         let number = Number::parse(tag.strip_prefix('v').unwrap_or(tag))?;
         Some(Release { number, published: release.published_at.as_deref().and_then(date) })
+    });
+    Ok(releases.collect())
+}
+
+/// Its file for Linux: the three systems get each version at once.
+fn flutter(network: &mut Network) -> Result<Vec<Release>, String> {
+    #[derive(Deserialize)]
+    struct Published {
+        channel: String,
+        version: String,
+        release_date: String,
+    }
+    #[derive(Deserialize)]
+    struct Document {
+        releases: Vec<Published>,
+    }
+    const HOST: &str = "storage.googleapis.com";
+    let path = "flutter_infra_release/releases/releases_linux.json";
+    let Document { releases } = read(HOST, &network.get(HOST, path, &[])?)?;
+    let releases = releases.iter().filter(|release| release.channel == "stable").filter_map(|release| {
+        Some(Release { number: Number::parse(&release.version)?, published: date(&release.release_date) })
     });
     Ok(releases.collect())
 }

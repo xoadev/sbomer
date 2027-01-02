@@ -97,6 +97,14 @@ impl Registries {
         self.has(&format!("api.github.com/repos/{repository}/releases?per_page=100"), &json!(releases));
     }
 
+    /// Each release with its channel.
+    pub fn flutter(&self, releases: &[(&str, Release)]) {
+        let release = |(channel, (version, days)): &(&str, Release)| json!({ "channel": channel, "version": version, "release_date": date(*days).unwrap_or_default() });
+        let releases: Vec<_> = releases.iter().map(release).collect();
+        let address = "storage.googleapis.com/flutter_infra_release/releases/releases_linux.json";
+        self.has(address, &json!({ "releases": releases }));
+    }
+
     /// Each tag has the digest that `digest` gives.
     pub fn docker(&self, repository: &str, tags: &[Release]) {
         let access = format!("auth.docker.io/token?service=registry.docker.io&scope=repository:{repository}:pull");
