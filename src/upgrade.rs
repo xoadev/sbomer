@@ -1,6 +1,7 @@
 //! Moves the versions that have a name, and the packages of the lockfiles, to newer ones. Each name ends in one line of the output, moved or not, and moves in
 //! every place or in none.
 
+mod back;
 mod cargo;
 mod lockfile;
 mod pnpm;
@@ -529,7 +530,7 @@ impl Upgrade<'_> {
                 continue;
             };
             let before = match lockfile::read(locked.file, text) {
-                Ok(contents) => contents.versions,
+                Ok(contents) => contents,
                 Err(Stop::Left(reason) | Stop::Failed(reason)) => {
                     rows.push(LockfileRow::still(locked.file, Status::Left, 0, reason));
                     continue;
@@ -539,7 +540,7 @@ impl Upgrade<'_> {
             let packages = |names: &mut dyn Iterator<Item = &String>| {
                 let asked: Vec<_> = names.filter_map(|name| locked.package(name)).collect();
                 let is_asked = |name: &&String| asked.iter().any(|asked| asked.eq_ignore_ascii_case(name));
-                before.keys().filter(is_asked).cloned().collect::<BTreeSet<_>>()
+                before.versions.keys().filter(is_asked).cloned().collect::<BTreeSet<_>>()
             };
             let job = Job {
                 root,

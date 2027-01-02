@@ -95,13 +95,17 @@ impl Registries {
         self.answers(&format!("index.crates.io/{place}"), "200 OK", releases.iter().map(line).collect::<String>());
     }
 
-    /// A package of npm that pnpm can read too: each version with what it needs.
+    /// A package of npm that pnpm can read too: each version with what it needs. What starts with `peer:` is asked of who
+    /// uses it.
     pub fn npm_package(&self, name: &str, releases: &[Package]) {
         let version = |((version, _), needs): &Package| {
-            let needs: HashMap<_, _> = needs.iter().copied().collect();
+            let peers = needs.iter().filter_map(|(name, range)| Some((name.strip_prefix("peer:")?, *range)));
+            let peers: HashMap<_, _> = peers.collect();
+            let needs = needs.iter().filter(|(name, _)| !name.starts_with("peer:"));
+            let needs: HashMap<_, _> = needs.copied().collect();
             let tarball = format!("{}/registry.npmjs.org/{name}/-/{name}-{version}.tgz", self.here);
             let dist = json!({ "tarball": tarball, "integrity": "sha512-AQI=" });
-            let document = json!({ "name": name, "version": version, "dependencies": needs, "dist": dist });
+            let document = json!({ "name": name, "version": version, "dependencies": needs, "peerDependencies": peers, "dist": dist });
             ((*version).to_owned(), document)
         };
         let versions: HashMap<_, _> = releases.iter().map(version).collect();
@@ -183,6 +187,10 @@ impl Registries {
     pub fn run(&self, folder: &Path, tool: &str, arguments: &[&str]) -> Output {
         let mut tool = Command::new(self.bin.path().join(tool));
         tool.env("PATH", self.search_path()).env("CI", "1").env("NO_PROXY", "*");
+        // pnpm does not tell two ports of a registry apart in its cache, and corepack keeps its versions in the same place.
+        let corepack = || PathBuf::from(std::env::var_os("HOME").unwrap()).join(".cache/node/corepack").into();
+        tool.env("COREPACK_HOME", std::env::var_os("COREPACK_HOME").unwrap_or_else(corepack));
+        tool.env("XDG_CACHE_HOME", self.bin.path().join("cache"));
         tool.env("CARGO_HOME", self.bin.path().join("home")).current_dir(folder).args(arguments).output().unwrap()
     }
 

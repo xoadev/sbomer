@@ -553,3 +553,235 @@ fn a_member_that_is_not_found_does_not_take_its_packages_out_of_the_lockfile() {
         assert_eq!(after[1], before[1]);
     }
 }
+
+/// The list of versions says nothing of who gets each one: one appears between those that there were.
+#[test]
+fn versions_that_appear_or_go_are_not_a_step_back() {
+    let bring = [(("1.0.0", Some(99)), &[][..]), (("1.1.0", Some(20)), &[("leaf", "1.1.0")])];
+    let leaf = ["1.0.0", "1.1.0", "1.2.0", "1.3.0", "2.0.0"].map(|version| ((version, Some(20)), &[][..]));
+    let asks = [(("1.0.0", Some(99)), &[("leaf", "^1.0.0")][..]), (("1.0.1", Some(20)), &[("leaf", "^2.0.0")])];
+    let (old, new) = (Registries::new(), Registries::new());
+    for (registries, count, leaves) in [(&old, 1, 3), (&new, 2, 5)] {
+        registries.npm_package("bring", &bring[..count]);
+        registries.npm_package("asks", &asks[..count]);
+        registries.npm_package("leaf", &leaf[..leaves]);
+        registries.npm_package("other", &asks[..1]);
+    }
+    let manifest = r#"{"dependencies": {"bring": "^1.0.0", "asks": "^1.0.0", "other": "1.0.0"}}"#;
+    let root = workspace(&[(".", manifest)], "packages: [.]\n", &old);
+    let output = new.sbomer("upgrade", root.path(), &["--no-major"]);
+    let said = text(&output.stdout);
+    let line = "  upgraded to another major: npm/leaf: 1.2.0 -> 1.1.0, 1.3.0, 2.0.0\n";
+    assert!(said.contains(line), "{said}");
+    assert!(said.contains("  upgraded: npm/asks: 1.0.0 -> 1.0.1 (direct)\n"), "{said}");
+}
+
+#[test]
+fn only_the_version_that_the_repository_asks_for_is_direct() {
+    let asks = [(("1.0.0", Some(99)), &[("leaf", "^1.0.0")][..])];
+    let leaf = ["1.0.0", "1.3.0", "2.0.0"].map(|version| ((version, Some(20)), &[][..]));
+    let (old, new) = (Registries::new(), Registries::new());
+    for registries in [&old, &new] {
+        registries.npm_package("asks", &asks);
+    }
+    old.npm_package("leaf", &[leaf[0], leaf[2]]);
+    new.npm_package("leaf", &leaf);
+    let manifest = r#"{"dependencies": {"leaf": "2.0.0", "asks": "1.0.0"}}"#;
+    let root = workspace(&[(".", manifest)], "packages: [.]\n", &old);
+    let output = new.sbomer("upgrade", root.path(), &[]);
+    assert!(text(&output.stdout).contains("  upgraded: npm/leaf: 1.0.0 -> 1.3.0\n"), "{}", text(&output.stdout));
+}
+
+/// pnpm can join the copies of a package in one that was there for somebody else, which is older.
+#[test]
+fn a_step_back_within_what_there_was_is_said_unless_it_can_be_a_fix() {
+    let asks = |range| [(("1.0.0", Some(99)), range)];
+    let (any, old) = (asks(&[("leaf", "^1.0.0")][..]), asks(&[("leaf", "1.9.1")][..]));
+    let manifest = r#"{"dependencies": {"first": "1.0.0", "second": "1.0.0", "third": "1.0.0", "leaf": "^1.0.0"}}"#;
+    let back = "  goes back: npm/leaf: 1.10.0 -> 1.9.1 for first\n";
+    for (days, who, said) in [
+        (Some(20), "/^  first@1.0.0:$/,/^$/", back),
+        (
+            Some(2),
+            "/^  first@1.0.0:$/,/^$/",
+            "left: pnpm-lock.yaml: its tool goes back: npm/leaf: 1.10.0 -> 1.9.1 for first\n",
+        ),
+        (
+            None,
+            "/^  first@1.0.0:$/,/^$/",
+            "left: pnpm-lock.yaml: its tool goes back: npm/leaf: 1.10.0 -> 1.9.1 for first\n",
+        ),
+        (
+            Some(20),
+            "/^importers:/,/^packages:/",
+            "left: pnpm-lock.yaml: its tool goes back: npm/leaf: 1.10.0 -> 1.9.1 for . of the repository\n",
+        ),
+    ] {
+        let registries = Registries::new();
+        registries.npm_package("first", &any);
+        registries.npm_package("second", &any);
+        registries.npm_package("third", &old);
+        registries.npm_package("leaf", &[(("1.9.1", Some(99)), &[]), (("1.10.0", Some(20)), &[])]);
+        let root = workspace(&[(".", manifest)], "packages: [.]\n", &registries);
+        registries.npm_package("leaf", &[(("1.9.1", Some(99)), &[]), (("1.10.0", days), &[])]);
+        let joins = format!("{who}{{s/leaf: 1.10.0/leaf: 1.9.1/;s/version: 1.10.0/version: 1.9.1/;}}");
+        let script =
+            format!("case $1 in\n  --version) echo 12.0.0 ;;\n  update) sed -i '{joins}' pnpm-lock.yaml ;;\nesac\n");
+        registries.tool("pnpm", &script);
+        let output = registries.sbomer("upgrade", root.path(), &[]);
+        assert!(
+            text(&output.stdout).contains(said),
+            "{days:?} {who}: {}{}",
+            text(&output.stdout),
+            text(&output.stderr)
+        );
+        assert_eq!(text(&output.stdout).starts_with("upgraded: "), said == back);
+        let lockfile = std::fs::read_to_string(root.path().join("pnpm-lock.yaml")).unwrap();
+        assert_eq!(lockfile.matches("leaf: 1.9.1").count() == 2, said == back, "{lockfile}");
+    }
+}
+
+/// Two copies of a package by its peers, that pnpm joins in the one with the older version.
+#[test]
+fn copies_that_are_joined_go_back_too() {
+    for (days, is_said) in [(Some(20), true), (Some(2), false)] {
+        let registries = Registries::new();
+        let peers = [("leaf", "^1.0.0"), ("peer:host", "*")];
+        registries.npm_package("copied", &[(("1.0.0", Some(99)), &peers), (("2.0.0", Some(99)), &peers)]);
+        registries.npm_package("keeps", &[(("1.0.0", Some(99)), &[("leaf", "^1.0.0")])]);
+        registries.npm_package("host", &[(("1.0.0", Some(99)), &[]), (("2.0.0", Some(99)), &[])]);
+        registries.npm_package("leaf", &[(("1.9.1", Some(99)), &[]), (("1.10.0", days), &[])]);
+        let asks = |copied: &str, host: &str| {
+            format!(r#"{{"dependencies": {{"copied": "{copied}", "host": "{host}", "keeps": "1.0.0"}}}}"#)
+        };
+        let root = workspace(
+            &[(".", &asks("1.0.0", "1.0.0")), ("one", &asks("1.0.0", "2.0.0")), ("two", &asks("2.0.0", "2.0.0"))],
+            "packages: [one, two]\n",
+            &registries,
+        );
+        let file = root.path().join("pnpm-lock.yaml");
+        let lockfile = std::fs::read_to_string(&file).unwrap();
+        let older = |lockfile: &str, copy: &str| {
+            let (start, rest) = lockfile.split_once(copy).unwrap();
+            format!("{start}{copy}{}", rest.replacen("leaf: 1.10.0", "leaf: 1.9.1", 1))
+        };
+        // The second and the third get the older one, which is then the only one that is left of the three.
+        let snapshots = lockfile.find("\nsnapshots:").unwrap();
+        let (top, snapshots) = lockfile.split_at(snapshots);
+        let snapshots = older(&older(snapshots, "copied@1.0.0(host@2.0.0):"), "copied@2.0.0(host@2.0.0):");
+        let leaf = "  leaf@1.10.0:\n    resolution: {integrity: sha512-AQI=}\n";
+        assert!(top.contains(leaf), "{top}");
+        let before =
+            format!("{}{}", top.replace(leaf, &format!("{leaf}\n{}", leaf.replace("1.10.0", "1.9.1"))), snapshots)
+                .replace("\n  leaf@1.10.0: {}\n", "\n  leaf@1.10.0: {}\n\n  leaf@1.9.1: {}\n");
+        std::fs::write(&file, &before).unwrap();
+        let joined = before.replace("version: 1.0.0(host@1.0.0)", "version: 2.0.0(host@2.0.0)");
+        let joined = joined.replace("version: 1.0.0(host@2.0.0)", "version: 2.0.0(host@2.0.0)");
+        let (top, snapshots) = joined.split_at(joined.find("\nsnapshots:").unwrap());
+        let copies = snapshots.split("\n\n").filter(|copy| !copy.contains("copied@1.0.0"));
+        let joined = format!("{top}{}", copies.collect::<Vec<_>>().join("\n\n"));
+        let after = root.path().join("joined");
+        std::fs::write(&after, joined).unwrap();
+        let script = format!(
+            "case $1 in\n  --version) echo 12.0.0 ;;\n  update) cp '{}' pnpm-lock.yaml ;;\nesac\n",
+            after.display()
+        );
+        registries.tool("pnpm", &script);
+        let output = registries.sbomer("upgrade", root.path(), &[]);
+        let said = text(&output.stdout);
+        assert!(said.contains("goes back: npm/leaf: 1.10.0 -> 1.9.1 for copied\n"), "{said}{before}");
+        assert_eq!(said.starts_with("upgraded: "), is_said, "{said}");
+    }
+}
+
+/// A `pnpm-lock.yaml` with who gets what, by the key of each copy: `.` is the repository.
+fn lockfile_of(links: &[(&str, &str, &str)]) -> String {
+    let mut snapshots: std::collections::BTreeMap<&str, Vec<(&str, &str)>> = std::collections::BTreeMap::new();
+    for (who, alias, gets) in links {
+        snapshots.entry(who).or_default().push((alias, gets));
+        snapshots.entry(gets).or_default();
+    }
+    let version = |alias: &str, key: &str| key.strip_prefix(&format!("{alias}@")).unwrap_or(key).to_owned();
+    let asked = snapshots.remove(".").unwrap();
+    let asked = asked.iter().map(|(alias, key)| {
+        format!("      {alias}:\n        specifier: '*'\n        version: {}\n", version(alias, key))
+    });
+    let keys: std::collections::BTreeSet<&str> = snapshots.keys().map(|key| key.split('(').next().unwrap()).collect();
+    let packages = keys.iter().map(|key| format!("  {key}:\n    resolution: {{integrity: sha512-AQI=}}\n"));
+    let copies = snapshots.iter().map(|(key, gets)| {
+        let gets: String =
+            gets.iter().map(|(alias, key)| format!("      {alias}: {}\n", version(alias, key))).collect();
+        if gets.is_empty() { format!("  {key}: {{}}\n") } else { format!("  {key}:\n    dependencies:\n{gets}") }
+    });
+    format!(
+        "lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n{}packages:\n{}snapshots:\n{}",
+        asked.collect::<String>(),
+        packages.collect::<String>(),
+        copies.collect::<String>()
+    )
+}
+
+/// Whoever got it: who asks for it, and what it is asked by, change at the same time.
+#[test]
+fn a_fix_less_than_a_week_old_is_never_lost_for_an_older_one() {
+    let before = [(".", "yyyy", "yyyy@1.0.0"), (".", "wwww", "wwww@1.0.0"), ("wwww@1.0.0", "leaf", "leaf@1.9.1")];
+    let (before, after) = (&before[..], [(".", "zzzz", "zzzz@1.0.0"), before[1], before[2]]);
+    let shapes = [
+        // With a new peer, with another version, and by another name.
+        (("xxxx", "xxxx@1.0.0(host@1.0.0)"), ("xxxx", "xxxx@1.0.0(host@2.0.0)")),
+        (("xxxx", "xxxx@1.0.0"), ("xxxx", "xxxx@1.0.1")),
+        (("xxxx", "xxxx@1.0.0"), ("other", "xxxx@1.0.1")),
+    ];
+    for (days, is_left) in [(Some(2), true), (None, true), (Some(20), false)] {
+        for ((was_by, was), (is_by, is)) in shapes {
+            let before = [before, &[("yyyy@1.0.0", was_by, was), (was, "leaf", "leaf@1.10.0")]].concat();
+            let after = [&after[..], &[("zzzz@1.0.0", is_by, is), (is, "leaf", "leaf@1.9.1")]].concat();
+            let root = repository(&[
+                ("sbomer.yaml", "components:\n  web:\n    - pnpm-lock.yaml\n"),
+                ("package.json", "{}"),
+                ("pnpm-lock.yaml", &lockfile_of(&before)),
+                ("after", &lockfile_of(&after)),
+            ]);
+            let registries = Registries::new();
+            registries.npm_package("leaf", &[(("1.9.1", Some(99)), &[]), (("1.10.0", days), &[])]);
+            registries.npm_package("zzzz", &[(("1.0.0", Some(99)), &[])]);
+            registries.npm_package("xxxx", &[(("1.0.0", Some(99)), &[]), (("1.0.1", Some(99)), &[])]);
+            let after = root.path().join("after");
+            let update = format!("cp '{}' pnpm-lock.yaml", after.display());
+            registries.tool("pnpm", &format!("case $1 in\n  --version) echo 12.0.0 ;;\n  update) {update} ;;\nesac\n"));
+            let output = registries.sbomer("upgrade", root.path(), &[]);
+            let said = text(&output.stdout);
+            let line =
+                "left: pnpm-lock.yaml: its tool takes npm/leaf 1.10.0 away, and leaves only older ones of its line\n";
+            assert_eq!(said == line, is_left, "{days:?} {was} {is}: {said}{}", text(&output.stderr));
+            assert!(is_left || said.contains("  removed: npm/leaf: 1.10.0"), "{days:?} {was} {is}: {said}");
+        }
+    }
+}
+
+/// The shape of a real lockfile: a version goes away with who asked for it, and another stays as it was.
+#[test]
+fn a_version_that_goes_away_with_who_asked_for_it_moves() {
+    let stays =
+        [(".", "zzzz", "zzzz@1.0.0"), ("zzzz@1.0.0", "xxxx", "xxxx@10.9.1"), ("xxxx@10.9.1", "leaf", "leaf@8.1.2")];
+    let goes =
+        [(".", "yyyy", "yyyy@5.0.8"), ("yyyy@5.0.8", "xxxx", "xxxx@10.5.0"), ("xxxx@10.5.0", "leaf", "leaf@8.1.4")];
+    let comes = [(".", "wwww", "wwww@1.0.0"), ("wwww@1.0.0", "leaf", "leaf@9.3.0")];
+    let root = repository(&[
+        ("sbomer.yaml", "components:\n  web:\n    - pnpm-lock.yaml\n"),
+        ("package.json", "{}"),
+        ("pnpm-lock.yaml", &lockfile_of(&[stays, goes].concat())),
+        ("after", &lockfile_of(&[&stays[..], &comes].concat())),
+    ]);
+    let registries = Registries::new();
+    registries.npm_package("leaf", &["8.1.2", "8.1.4", "9.3.0"].map(|version| ((version, Some(30)), &[][..])));
+    registries.npm_package("wwww", &[(("1.0.0", Some(30)), &[])]);
+    registries.npm_package("xxxx", &["10.5.0", "10.9.1"].map(|version| ((version, Some(30)), &[][..])));
+    registries.npm_package("yyyy", &[(("5.0.8", Some(30)), &[])]);
+    let update = format!("cp '{}' pnpm-lock.yaml", root.path().join("after").display());
+    registries.tool("pnpm", &format!("case $1 in\n  --version) echo 12.0.0 ;;\n  update) {update} ;;\nesac\n"));
+    let output = registries.sbomer("upgrade", root.path(), &[]);
+    let said = text(&output.stdout);
+    assert!(said.starts_with("upgraded: pnpm-lock.yaml: ") && !said.contains("goes back"), "{said}");
+    assert!(said.contains("upgraded to another major: npm/leaf: 8.1.4 -> 9.3.0\n"), "{said}");
+}

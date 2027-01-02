@@ -3,7 +3,7 @@
 
 use crate::address::{self, Address};
 use crate::graph;
-use crate::package::{Hash, Identity, Kind, Origin, Package, Packages, Relations, Scope};
+use crate::package::{Hash, Identity, Kind, Link, Origin, Package, Packages, Relations, Scope};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -93,6 +93,16 @@ impl Lockfile {
             }
             packages.add(package)?;
         }
+        for (importer, asked) in &self.importers {
+            let asked = [&asked.dependencies, &asked.optional_dependencies, &asked.dev_dependencies];
+            let asked = asked.into_iter().flatten().map(|(name, asked)| (name, &asked.version));
+            packages.links.extend(self.links(&format!("./{importer}"), None, asked)?);
+        }
+        for (key, snapshot) in &self.snapshots {
+            let purl = self.package(key)?.purl;
+            let asked = snapshot.dependencies.iter().chain(&snapshot.optional_dependencies);
+            packages.links.extend(self.links(key, Some(&purl), asked)?);
+        }
         packages.direct_is_partial |= self.links_out();
         Ok(())
     }
@@ -122,6 +132,22 @@ impl Lockfile {
             }
         }
         Ok((shipped, development))
+    }
+
+    fn links<'names>(
+        &self,
+        who: &str,
+        whose: Option<&str>,
+        asked: impl Iterator<Item = (&'names String, &'names String)>,
+    ) -> Result<Vec<Link>, String> {
+        let from_outside = asked.filter(|(_, version)| !version.starts_with("link:"));
+        let link = |(alias, gets): (&String, &String)| {
+            let gets = self.key(alias, gets)?;
+            let purl = self.package(gets)?.purl;
+            let whose = whose.map(str::to_owned);
+            Ok(Link { who: who.to_owned(), whose, alias: alias.clone(), gets: gets.to_owned(), purl })
+        };
+        from_outside.map(link).collect()
     }
 
     fn needs(&self, snapshot: &Snapshot) -> Result<Vec<&str>, String> {

@@ -319,10 +319,21 @@ version to be a week old without losing what is there. Any other lockfile is lef
 - **Indirect packages, and those asked for with a range**, go to the newest version that what asks
   for them allows. No manifest changes, so one asked for with an exact version stays.
 - **What is there and is not a week old yet stays**, and does not stop the others.
+- **Nothing goes back**: the lockfile is left if somebody that is still there gets an older version
+  than before. Two cases are only said, in a line that starts with `goes back`, with who gets it:
+  when the lockfile already had that version and the newer one, or a later one of its line, stays
+  for others; and when who asks moves to a newer version of itself that the lockfile already had,
+  which asks for the older one. Both stop it if the repository gets it itself, or if the newer one
+  is less than a week old or has no date. So a fix that is older can be lost by an indirect package,
+  and that line is what says it. And whoever got it, one less than a week old, or with no date, is
+  never lost for an older one of its line: the lockfile is left. One that is older and is lost
+  because who asked for it changed too is not seen.
 - **A package that `sbomer.yaml` names too** does not move, neither in one place nor in the other.
 
-Each package that moves has its line, and the others are counted. With `--json`, they are in
-`lockfiles`. A package is named by its type and its name, and then it says why it does not move:
+Each package that moves has its line, and the others are counted. One that goes to a major that the
+lockfile did not have is marked, and `--no-major` does not stop it: who asks for it decides. With
+`--json`, they are in `lockfiles`. A package is named by its type and its name, and then it says why
+it does not move:
 
 ```sh
 sbomer upgrade npm/leaflet
