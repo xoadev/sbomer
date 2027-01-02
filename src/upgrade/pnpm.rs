@@ -8,12 +8,12 @@ use crate::registry::Stop;
 use crate::tool::{Copy, Trouble};
 use regex::Regex;
 use serde_json::{Map, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::LazyLock;
 
-/// The first with `minimumReleaseAge`. An older one ignores it.
-const OLDEST: &str = "10.16.0";
+/// The first whose `minimumReleaseAge` can except a version. An older one waits for nothing, or for what is there too.
+const OLDEST: &str = "10.19.0";
 
 const WORKSPACE_FILE: &str = "pnpm-workspace.yaml";
 const DEPENDENCIES: [&str; 4] = ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"];
@@ -23,7 +23,7 @@ const MANIFEST_FIELDS: [&str; 8] =
     ["name", "version", "private", "engines", "os", "cpu", "peerDependenciesMeta", "dependenciesMeta"];
 
 /// The settings that only have names, versions or switches. One that is not here is not copied, and the lockfile is left.
-const SETTINGS: [&str; 38] = [
+const SETTINGS: [&str; 37] = [
     "allowBuilds",
     "allowedDeprecatedVersions",
     "autoInstallPeers",
@@ -41,7 +41,6 @@ const SETTINGS: [&str; 38] = [
     "linkWorkspacePackages",
     "minimumReleaseAge",
     "minimumReleaseAgeExclude",
-    "minimumReleaseAgeStrict",
     "neverBuiltDependencies",
     "nodeLinker",
     "onlyBuiltDependencies",
@@ -97,13 +96,12 @@ pub fn update(job: &Job) -> Result<Updated, Stop> {
     let folder = Path::new(job.file).parent().unwrap_or(Path::new(""));
     let beside = |file: &str| folder.join(file).to_string_lossy().into_owned();
     let mut settings = workspace(job, folder)?;
-    for (field, file) in text_of(&mut settings, "patchedDependencies").into_iter().flatten() {
-        let Some(file) = file.as_str() else { return Err(left(WORKSPACE_FILE, field)) };
-        copy.write(&beside(file), &job.read(&beside(file))?)?;
-    }
+    // Without it, pnpm could take what has not waited.
+    settings.remove("minimumReleaseAgeStrict");
+    check_packages(&settings)?;
     for importer in importers(job)? {
-        let file = folder.join(&importer).join("package.json").to_string_lossy().into_owned();
-        let file = file.trim_start_matches("./").replace("/./", "/");
+        let importer = if importer == "." { folder.to_owned() } else { folder.join(importer) };
+        let file = importer.join("package.json").to_string_lossy().into_owned();
         let manifest = manifest(&file, &job.read(&file)?, &mut settings)?;
         copy.write(&file, &manifest)?;
     }
@@ -125,7 +123,8 @@ pub fn update(job: &Job) -> Result<Updated, Stop> {
     check_version(pnpm(vec!["--version".to_owned()]))?;
     let common = ["--lockfile-only", "--ignore-scripts", "--ignore-pnpmfile", "--config.blockExoticSubdeps=true"];
     let common = || common.map(str::to_owned).into_iter();
-    let mut update: Vec<String> = ["update", "--depth", "Infinity", "--no-save"].map(str::to_owned).into();
+    let mut update: Vec<String> =
+        ["update", "--recursive", "--depth", "Infinity", "--no-save"].map(str::to_owned).into();
     update.extend(common());
     update.push(format!("--config.minimumReleaseAge={age}"));
     update.extend(excluded.iter().map(|package| format!("--config.minimumReleaseAgeExclude={package}")));
@@ -135,7 +134,10 @@ pub fn update(job: &Job) -> Result<Updated, Stop> {
         ["install", "--frozen-lockfile", "--config.minimumReleaseAge=0"].map(str::to_owned).into();
     accept.extend(common());
     pnpm(accept).map_err(|trouble| tool_failed("pnpm", trouble))?;
-    Ok(Updated { text: copy.read(job.file)? })
+    Ok(Updated {
+        text: copy.read(job.file)?,
+        unwaited: Box::new(move |name, version| is_excepted(&excluded, name, version)),
+    })
 }
 
 fn check_version(version: Result<String, Trouble>) -> Result<(), Stop> {
@@ -149,20 +151,59 @@ fn check_version(version: Result<String, Trouble>) -> Result<(), Stop> {
 }
 
 /// What goes without the wait: what the lockfile already has, or pnpm refuses it whole, what the repository says, and
-/// what is asked for `--now`.
+/// what is asked for `--now`. Each name has one rule, since some versions of pnpm only look at the first.
 fn excluded(job: &Job, own: Option<&Value>) -> Result<Vec<String>, Stop> {
-    let mut excluded = Vec::new();
-    for package in own.and_then(Value::as_array).into_iter().flatten() {
-        excluded.push(package.as_str().ok_or_else(|| left(WORKSPACE_FILE, "minimumReleaseAgeExclude"))?.to_owned());
-    }
-    for (name, versions) in job.before {
-        if job.now && job.names.contains(name) {
-            excluded.push(name.clone());
-        } else {
-            excluded.extend(versions.numbers.iter().map(|version| format!("{name}@{version}")));
+    let mut whole = BTreeSet::new();
+    let mut versions: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for rule in own.and_then(Value::as_array).into_iter().flatten() {
+        let rule = rule.as_str().ok_or_else(|| left(WORKSPACE_FILE, "minimumReleaseAgeExclude"))?;
+        match rule.rsplit_once('@').filter(|(name, _)| !name.is_empty()) {
+            Some((name, own)) => {
+                versions.entry(name.to_owned()).or_default().extend(own.split("||").map(|own| own.trim().to_owned()));
+            }
+            None => {
+                whole.insert(rule.to_owned());
+            }
         }
     }
-    Ok(excluded)
+    for (name, here) in job.before {
+        if job.now && job.names.contains(name) {
+            whole.insert(name.clone());
+        } else {
+            versions.entry(name.clone()).or_default().extend(here.numbers.iter().cloned());
+        }
+    }
+    versions.retain(|name, _| !whole.contains(name));
+    let versions = versions
+        .into_iter()
+        .map(|(name, versions)| format!("{name}@{}", versions.into_iter().collect::<Vec<_>>().join(" || ")));
+    Ok(whole.into_iter().chain(versions).collect())
+}
+
+/// Whether the repository lets a package go without the wait, by its own rules.
+fn is_excepted(rules: &[String], name: &str, version: &str) -> bool {
+    rules.iter().any(|rule| match rule.rsplit_once('@').filter(|(name, _)| !name.is_empty()) {
+        Some((of, versions)) => of == name && versions.split("||").any(|own| own.trim() == version),
+        None => {
+            Regex::new(&format!("^{}$", regex::escape(rule).replace(r"\*", ".*"))).is_ok_and(|rule| rule.is_match(name))
+        }
+    })
+}
+
+/// The folders where pnpm looks for packages, which it would read out of the copy too.
+fn check_packages(settings: &Map<String, Value>) -> Result<(), Stop> {
+    let folders = settings.get("packages").and_then(Value::as_array).into_iter().flatten();
+    let is_outside = |folder: &Value| {
+        folder
+            .as_str()
+            .is_none_or(|folder| folder.contains("..") || folder.trim_start_matches('!').starts_with(['/', '~']))
+    };
+    match folders.into_iter().find(|folder| is_outside(folder)) {
+        Some(folder) => {
+            Err(Stop::Left(format!("{WORKSPACE_FILE} has {folder} in `packages`, which is out of its folder")))
+        }
+        None => Ok(()),
+    }
 }
 
 fn left(file: &str, setting: &str) -> Stop {
@@ -203,7 +244,7 @@ fn check_settings(file: &str, settings: &Map<String, Value>) -> Result<(), Stop>
     for (setting, value) in settings {
         if SETTINGS_WITH_DEPENDENCIES.contains(&setting.as_str()) {
             check_sources(file, setting, value)?;
-        } else if setting != "patchedDependencies" && !SETTINGS.contains(&setting.as_str()) {
+        } else if setting != "minimumReleaseAgeStrict" && !SETTINGS.contains(&setting.as_str()) {
             return Err(left(file, setting));
         }
     }
@@ -239,9 +280,6 @@ fn manifest(file: &str, text: &str, settings: &mut Map<String, Value>) -> Result
             "pnpm" => {
                 let own = value.as_object().cloned().unwrap_or_default();
                 check_settings(file, &own)?;
-                if own.contains_key("patchedDependencies") {
-                    return Err(left(file, "patchedDependencies"));
-                }
                 for (setting, value) in own {
                     settings.entry(setting).or_insert(value);
                 }
@@ -270,10 +308,6 @@ fn npmrc(text: &str) -> Result<String, Stop> {
         kept += &format!("{setting}={value}\n");
     }
     Ok(kept)
-}
-
-fn text_of<'map>(settings: &'map mut Map<String, Value>, name: &str) -> Option<&'map Map<String, Value>> {
-    settings.get(name).and_then(Value::as_object)
 }
 
 #[cfg(test)]

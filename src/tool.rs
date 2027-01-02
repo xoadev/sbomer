@@ -3,7 +3,7 @@
 
 use crate::address;
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use tempfile::TempDir;
 
@@ -28,8 +28,16 @@ const PASSED: [&str; 13] = [
 const TOOL_HOMES: [(&str, &str); 2] = [("RUSTUP_HOME", ".rustup"), ("COREPACK_HOME", ".cache/node/corepack")];
 
 /// What a tool would read from a folder above the copy.
-const READ_FROM_ABOVE: [&str; 6] =
-    [".cargo", ".npmrc", ".pnpmfile.cjs", "Cargo.toml", "package.json", "pnpm-workspace.yaml"];
+const READ_FROM_ABOVE: [&str; 8] = [
+    ".cargo",
+    ".npmrc",
+    ".pnpmfile.cjs",
+    "Cargo.toml",
+    "package.json",
+    "pnpm-workspace.yaml",
+    "rust-toolchain",
+    "rust-toolchain.toml",
+];
 
 pub enum Trouble {
     NotInstalled,
@@ -55,8 +63,11 @@ impl Copy {
         Ok(Copy { files, home })
     }
 
-    /// `file` is relative to the root of the repository, and inside it.
+    /// `file` is relative to the root of the repository. One that could be out of the copy is refused.
     pub fn write(&self, file: &str, text: &str) -> Result<(), String> {
+        if !Path::new(file).components().all(|part| matches!(part, Component::Normal(_))) {
+            return Err(format!("`{file}` is not a path inside the repository"));
+        }
         let path = self.files.path().join(file);
         let made = path.parent().map_or(Ok(()), std::fs::create_dir_all);
         made.and_then(|()| std::fs::write(&path, text)).map_err(|error| format!("cannot copy {file}: {error}"))
@@ -82,7 +93,10 @@ impl Copy {
             Some((name, std::env::var_os(name).or_else(default)?))
         }));
         tool.env("HOME", self.home.path()).env("CARGO_HOME", self.home.path().join("cargo"));
-        tool.env("CI", "1").env("COREPACK_ENABLE_DOWNLOAD_PROMPT", "0").envs(variables.iter().copied());
+        tool.env("CI", "1")
+            .env("COREPACK_ENABLE_DOWNLOAD_PROMPT", "0")
+            .env("COREPACK_ENV_FILE", "0")
+            .envs(variables.iter().copied());
         let output = tool.output().map_err(|error| match error.kind() {
             ErrorKind::NotFound => Trouble::NotInstalled,
             _ => Trouble::Failed(error.to_string()),
@@ -109,6 +123,15 @@ fn reason(said: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nothing_is_written_out_of_the_copy() {
+        let copy = Copy::new().unwrap();
+        for file in ["../a", "a/../../b", "a/../b", "/tmp/a", "./a", ""] {
+            assert!(copy.write(file, "").is_err(), "{file}");
+        }
+        assert!(copy.write("a/b/c", "").is_ok());
+    }
 
     #[test]
     fn the_reason_is_short_with_no_address() {

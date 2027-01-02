@@ -313,8 +313,8 @@ an hour to each address, one per name: when it refuses, the name fails and can b
 ### The packages of a lockfile
 
 `upgrade` also moves what `pnpm-lock.yaml` and `Cargo.lock` have, with their own tool, which has to
-be in the `PATH`: pnpm 10.16 or later, or Cargo 1.100 or later, the first ones that can wait for a
-version to be a week old. Any other lockfile is left.
+be in the `PATH`: pnpm 10.19 or later, or Cargo 1.100 or later, the first ones that can wait for a
+version to be a week old without losing what is there. Any other lockfile is left.
 
 - **Indirect packages, and those asked for with a range**, go to the newest version that what asks
   for them allows. No manifest changes, so one asked for with an exact version stays.
@@ -340,8 +340,8 @@ Nothing is installed, and no code of a package nor of the repository is run. So 
 the manifests, without their scripts, and the settings that are known to be harmless, and the tool
 gets no credentials. A lockfile is left when that is not enough:
 
-- pnpm's settings have one that sbomer does not know, a registry or a `configDependencies`, or the
-  lockfile was made with a `.pnpmfile.cjs`.
+- pnpm's settings have one that sbomer does not know, a registry, a patch or a `configDependencies`,
+  or the lockfile was made with a `.pnpmfile.cjs`.
 - `packageManager` is not an exact version of pnpm, or the toolchain of Rust is not a version or a
   channel.
 - Cargo's configuration has something that changes where packages come from.

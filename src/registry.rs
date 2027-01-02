@@ -182,6 +182,19 @@ impl Source {
         text.contains(&self.package.to_lowercase())
     }
 
+    /// When each version was published, whatever version it is. Only of npm and Cargo, whose lockfiles are moved.
+    pub fn dates(&self, network: &mut Network) -> Result<HashMap<String, OffsetDateTime>, String> {
+        let dates = match self.registry {
+            Registry::Npm => npm_document(&self.package, network)?.time,
+            Registry::Cargo => cargo_index(&self.package, network)?
+                .into_iter()
+                .filter_map(|CargoVersion { vers, pubtime, .. }| Some((vers, pubtime?.into())))
+                .collect(),
+            _ => HashMap::new(),
+        };
+        Ok(dates.into_iter().filter_map(|(version, text)| Some((version, date(text.as_str()?)?))).collect())
+    }
+
     /// What the registry has, but for what its authors took back or mark as a pre-release.
     pub fn offer(&self, network: &mut Network) -> Result<Offer, Stop> {
         let package = self.package.as_str();
@@ -277,12 +290,6 @@ impl Offer {
         [newest(&mut with_refusal().filter(|(_, refusal)| refusal.is_none())), newest(&mut with_refusal())]
     }
 
-    /// When a release was, if it is one that can be taken.
-    pub fn published(&self, version: &str) -> Option<OffsetDateTime> {
-        let Offer::Releases(releases) = self else { return None };
-        releases.iter().find(|release| release.number.as_str() == version)?.published
-    }
-
     pub fn ask(&self, number: &Number, wait: Wait, network: &mut Network) -> Result<Answer, String> {
         match self {
             Offer::Releases(releases) => {
@@ -314,25 +321,31 @@ fn read<Answer: DeserializeOwned>(host: &str, text: &str) -> Result<Answer, Stri
     serde_json::from_str(text).map_err(|_| format!("{host} answered something that sbomer does not understand"))
 }
 
-fn npm(package: &str, network: &mut Network) -> Result<Vec<Release>, Stop> {
-    #[derive(Deserialize)]
-    struct Version {
-        #[serde(default)]
-        deprecated: serde_json::Value,
-    }
-    #[derive(Deserialize)]
-    struct Document {
-        #[serde(rename = "dist-tags")]
-        tags: HashMap<String, String>,
-        versions: HashMap<String, Version>,
-        time: HashMap<String, serde_json::Value>,
-    }
+#[derive(Deserialize)]
+struct NpmVersion {
+    #[serde(default)]
+    deprecated: serde_json::Value,
+}
+
+#[derive(Deserialize)]
+struct NpmDocument {
+    #[serde(rename = "dist-tags")]
+    tags: HashMap<String, String>,
+    versions: HashMap<String, NpmVersion>,
+    time: HashMap<String, serde_json::Value>,
+}
+
+fn npm_document(package: &str, network: &mut Network) -> Result<NpmDocument, String> {
     const HOST: &str = "registry.npmjs.org";
-    let document: Document = read(HOST, &network.get(HOST, &package.replace('/', "%2f"), &[])?)?;
+    read(HOST, &network.get(HOST, &package.replace('/', "%2f"), &[])?)
+}
+
+fn npm(package: &str, network: &mut Network) -> Result<Vec<Release>, Stop> {
+    let document = npm_document(package, network)?;
     // What is above it is published for whoever asks for it by its tag.
     let latest = document.tags.get("latest").and_then(|latest| Number::parse(latest));
     let latest = latest.ok_or_else(|| Stop::Left(format!("npm/{package} has no `latest` that is only numbers")))?;
-    let releases = document.versions.iter().filter_map(|(version, Version { deprecated })| {
+    let releases = document.versions.iter().filter_map(|(version, NpmVersion { deprecated })| {
         let number = Number::parse(version)?;
         let is_deprecated = !matches!(deprecated, serde_json::Value::Null | serde_json::Value::Bool(false))
             && deprecated.as_str() != Some("");
@@ -343,13 +356,14 @@ fn npm(package: &str, network: &mut Network) -> Result<Vec<Release>, Stop> {
     Ok(releases.collect())
 }
 
-fn cargo(package: &str, network: &mut Network) -> Result<Vec<Release>, String> {
-    #[derive(Deserialize)]
-    struct Version {
-        vers: String,
-        yanked: bool,
-        pubtime: Option<String>,
-    }
+#[derive(Deserialize)]
+struct CargoVersion {
+    vers: String,
+    yanked: bool,
+    pubtime: Option<String>,
+}
+
+fn cargo_index(package: &str, network: &mut Network) -> Result<Vec<CargoVersion>, String> {
     const HOST: &str = "index.crates.io";
     // See <https://doc.rust-lang.org/cargo/reference/registry-index.html#index-files>.
     let name = package.to_ascii_lowercase();
@@ -360,14 +374,15 @@ fn cargo(package: &str, network: &mut Network) -> Result<Vec<Release>, String> {
         _ => format!("{}/{}", &name[..2], &name[2..4]),
     };
     let answer = network.get(HOST, &format!("{directory}/{name}"), &[])?;
-    let mut releases = Vec::new();
-    for line in answer.lines().filter(|line| !line.is_empty()) {
-        let Version { vers, yanked, pubtime } = read(HOST, line)?;
-        if let Some(number) = Number::parse(&vers).filter(|_| !yanked) {
-            releases.push(Release { number, published: pubtime.as_deref().and_then(date) });
-        }
-    }
-    Ok(releases)
+    answer.lines().filter(|line| !line.is_empty()).map(|line| read(HOST, line)).collect()
+}
+
+fn cargo(package: &str, network: &mut Network) -> Result<Vec<Release>, String> {
+    let versions = cargo_index(package, network)?.into_iter().filter(|version| !version.yanked);
+    let releases = versions.filter_map(|CargoVersion { vers, pubtime, .. }| {
+        Some(Release { number: Number::parse(&vers)?, published: pubtime.as_deref().and_then(date) })
+    });
+    Ok(releases.collect())
 }
 
 fn pypi(package: &str, network: &mut Network) -> Result<Vec<Release>, String> {

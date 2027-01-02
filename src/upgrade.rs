@@ -535,8 +535,11 @@ impl Upgrade<'_> {
                     continue;
                 }
             };
+            // By the name that the lockfile gives them: a registry does not tell capitals apart.
             let packages = |names: &mut dyn Iterator<Item = &String>| {
-                names.filter_map(|name| locked.package(name)).map(str::to_owned).collect::<BTreeSet<_>>()
+                let asked: Vec<_> = names.filter_map(|name| locked.package(name)).collect();
+                let is_asked = |name: &&String| asked.iter().any(|asked| asked.eq_ignore_ascii_case(name));
+                before.keys().filter(is_asked).cloned().collect::<BTreeSet<_>>()
             };
             let job = Job {
                 root,

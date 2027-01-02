@@ -38,12 +38,17 @@ jobs:
           cache: false
       - uses: xoadev/xoa-base/.github/actions/linters@b43e6e521c272356cb56272c6a665ec57da6ab40 # v0.5.9
 
-      # The tests of the lockfiles run the real one.
+      # The tests of the lockfiles run the real one, and then the oldest that `upgrade` takes.
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 12.28.0
 
       - run: make -k check
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 10.19.0
+          dest: ~/oldest-pnpm
+      - run: make test-lockfiles
 
       # The files of a release, built here too: a change that breaks them is found on its pull request.
       - name: Both static binaries

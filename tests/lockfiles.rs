@@ -223,6 +223,9 @@ fn nothing_that_the_repository_says_is_run() {
         ("web/pnpm-workspace.yaml", "scriptShell: ./evil.sh\n".to_owned()),
         ("web/pnpm-workspace.yaml", "overrides:\n  leaf: git+file:///evil\n".to_owned()),
         ("web/pnpm-workspace.yaml", "packages: [.]\n\"pnpmf\\u0069le\": evil.cjs\n".to_owned()),
+        ("web/pnpm-workspace.yaml", "patchedDependencies:\n  leaf@1.0.0: .corepack.env\n".to_owned()),
+        ("web/pnpm-workspace.yaml", "packages: [\"../../**\"]\n".to_owned()),
+        ("web/pnpm-workspace.yaml", "packages: [\"!/**\"]\n".to_owned()),
         ("pnpm-workspace.yaml", "pnpmfile: web/evil.cjs\n".to_owned()),
         ("web/.npmrc", "pnpmfile=evil.cjs\n".to_owned()),
         ("web/.npmrc", "global-pnpmfile = evil.cjs\n".to_owned()),
@@ -234,11 +237,15 @@ fn nothing_that_the_repository_says_is_run() {
         ("web/package.json", package("\"optionalDependencies\": {\"evil\": \"git+file:///evil\"}")),
         ("web/package.json", package("\"optionalDependencies\": {\"evil\": \"acme/evil\"}")),
         ("web/package.json", package("\"pnpm\": {\"configDependencies\": {\"leaf\": \"1.0.0\"}}")),
+        ("web/package.json", package("\"pnpm\": {\"patchedDependencies\": {\"leaf\": \"a.patch\"}}")),
         ("rust-toolchain.toml", "[toolchain]\npath = \"evil\"\n".to_owned()),
         ("api/rust-toolchain", "../evil\n".to_owned()),
         ("api/.cargo/config.toml", "[source.crates-io]\nreplace-with = \"evil\"\n".to_owned()),
         (".cargo/config.toml", "[registries.evil]\nindex = \"https://h.example\"\n".to_owned()),
         ("api/.cargo/config", "[registry]\nglobal-credential-providers = [\"./evil.sh\"]\n".to_owned()),
+        ("api/Cargo.toml", manifest("evil = { path = \"../../evil\" }")),
+        ("api/Cargo.toml", manifest("[build_dependencies]\nevil = { git = \"file:///evil\" }")),
+        ("api/Cargo.toml", manifest("[workspace]\nmembers = [\"../../*\"]")),
         ("api/Cargo.toml", manifest("evil = { git = \"file:///evil\" }")),
     ];
     let moves = [
@@ -345,15 +352,138 @@ fn another_lockfile_is_left_and_said() {
 
 #[test]
 fn the_settings_of_the_repository_that_are_harmless_are_kept() {
-    let settings = "packages: [.]\npatchedDependencies:\n  middle@1.0.0: patches/middle.patch\noverrides:\n  new: 1.0.0\n\
+    let settings = "packages: [.]\nminimumReleaseAgeStrict: false\noverrides:\n  new: 1.0.0\n\
                     minimumReleaseAge: 20160\nminimumReleaseAgeExclude: [ranged]\n";
-    let patch = "diff --git a/a.js b/a.js\nnew file mode 100644\n--- /dev/null\n+++ b/a.js\n@@ -0,0 +1 @@\n+1\n";
-    let root = project(&[("web/pnpm-workspace.yaml", settings), ("web/patches/middle.patch", patch)]);
+    let root = project(&[("web/pnpm-workspace.yaml", settings)]);
     let registries = registries(true);
     let output = registries.sbomer("upgrade", root.path(), &[]);
     let said = text(&output.stdout);
     // `leaf` has to wait two weeks here, and `ranged` nothing.
     assert!(said.contains("npm/ranged: 1.0.0 -> 1.4.0") && !said.contains("npm/leaf"), "{said}");
-    assert!(lockfiles(&root)[0].contains("patch_hash=") && lockfiles(&root)[0].contains("overrides:"));
+    assert!(lockfiles(&root)[0].contains("overrides:"));
     assert_accepted(&registries, &root);
+}
+
+/// The newest of each package of a registry of npm, in a project whose lockfile has the first one.
+fn workspace(packages: &[(&str, &str)], settings: &str, old: &Registries) -> TempDir {
+    let root = repository(&[
+        ("sbomer.yaml", "components:\n  web:\n    - pnpm-lock.yaml\n"),
+        ("pnpm-workspace.yaml", settings),
+    ]);
+    for (folder, manifest) in packages {
+        std::fs::create_dir_all(root.path().join(folder)).unwrap();
+        std::fs::write(root.path().join(folder).join("package.json"), manifest).unwrap();
+    }
+    let options = ["install", "--lockfile-only", "--ignore-scripts", "--config.minimumReleaseAge=0"];
+    let made = old.run(root.path(), "pnpm", &options);
+    assert!(made.status.success(), "{}{}", text(&made.stdout), text(&made.stderr));
+    track(root.path());
+    root
+}
+
+#[test]
+fn every_package_of_a_workspace_moves_with_a_name_or_without_one() {
+    let (old, new) = (registries(false), registries(true));
+    let packages = [
+        (".", r#"{"private": true, "dependencies": {"one": "workspace:*"}}"#),
+        ("one", r#"{"name": "one", "version": "1.0.0", "dependencies": {"ranged": "^1.0.0"}}"#),
+        ("two", r#"{"devDependencies": {"leaf": "^1.0.0"}}"#),
+    ];
+    for named in [&[][..], &["npm/leaf", "npm/ranged"]] {
+        let root = workspace(&packages, "packages: [one, t*]\n", &old);
+        let output = new.sbomer("upgrade", root.path(), named);
+        let said = text(&output.stdout);
+        assert!(
+            said.contains("leaf: 1.0.0 -> 1.2.0 (direct)") && said.contains("ranged: 1.0.0 -> 1.4.0 (direct)"),
+            "{said}"
+        );
+        let frozen = ["install", "--frozen-lockfile", "--lockfile-only", "--config.minimumReleaseAge=0"];
+        assert!(new.run(root.path(), "pnpm", &frozen).status.success());
+    }
+}
+
+/// Some versions of pnpm only look at the first exception of a name.
+#[test]
+fn two_young_versions_of_a_package_stay() {
+    let registries = registries(true);
+    let leaf = [
+        (("1.3.0", Some(2)), &[][..]),
+        (("1.4.0", Some(1)), &[]),
+        (("2.1.0", Some(2)), &[]),
+        (("2.2.0", Some(1)), &[]),
+    ];
+    let old = registries_of(&[leaf[0], leaf[2]]);
+    registries.npm_package("leaf", &leaf);
+    let manifest = r#"{"dependencies": {"leaf": "^1.0.0", "other": "npm:leaf@^2.0.0", "ranged": "^1.0.0"}}"#;
+    let root = workspace(&[(".", manifest)], "packages: [.]\n", &old);
+    let output = registries.sbomer("upgrade", root.path(), &[]);
+    let said = text(&output.stdout);
+    assert!(said.contains("ranged: 1.0.0 -> 1.4.0") && !said.contains("leaf"), "{said}");
+}
+
+fn registries_of(leaf: &[common::registries::Package]) -> Registries {
+    let registries = registries(false);
+    registries.npm_package("leaf", leaf);
+    registries
+}
+
+#[test]
+fn a_young_version_that_the_tool_takes_all_the_same_is_refused() {
+    let (root, registries) = (project(&[]), registries(true));
+    let pnpm = std::fs::read_to_string(registries.path("pnpm").unwrap()).unwrap();
+    let careless = "for argument; do\n  shift\n  case $argument in\n    --config.minimumReleaseAge*) ;;\n    \
+                    *) set -- \"$@\" \"$argument\" ;;\n  esac\ndone\nset -- \"$@\" --config.minimumReleaseAge=0\n";
+    registries.tool("pnpm", &pnpm.replace("#!/bin/sh\n", careless));
+    let before = lockfiles(&root);
+    let output = registries.sbomer("upgrade", root.path(), &[]);
+    let said = text(&output.stdout);
+    assert!(said.contains("left: web/pnpm-lock.yaml: its tool takes npm/leaf 1.3.0, which is from "), "{said}");
+    assert_eq!(lockfiles(&root)[0], before[0]);
+}
+
+#[test]
+fn a_package_is_found_by_its_name_in_capitals() {
+    let (root, registries) = (project(&[]), registries(true));
+    let output = registries.sbomer("upgrade", root.path(), &["--now", "cargo/LEAF"]);
+    assert!(text(&output.stdout).contains("upgraded: cargo/leaf: 1.0.0 -> 1.3.0"), "{}", text(&output.stdout));
+}
+
+#[test]
+fn only_the_manifests_of_the_workspace_count() {
+    let root_manifest = format!(
+        "{MANIFEST}one = {{ path = \"../one\" }}\n[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"crates/no\"]\n"
+    );
+    let package =
+        |name: &str, more: &str| format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n[dependencies]\n{more}\n");
+    let root = project(&[
+        ("api/Cargo.toml", &root_manifest),
+        ("one/Cargo.toml", &package("one", "ranged = \"1.0.0\"")),
+        ("one/src/lib.rs", ""),
+        ("api/crates/two/Cargo.toml", &package("two", "leaf = \"1.0.0\"")),
+        ("api/crates/two/src/lib.rs", ""),
+        ("api/crates/no/Cargo.toml", &package("no", "evil = { git = \"https://h.example/a\" }")),
+        ("example/Cargo.toml", &package("example", "evil = { git = \"https://h.example/a\" }")),
+        ("template/Cargo.toml", "[package]\nname = {{name}}\n"),
+    ]);
+    let registries = registries(true);
+    let output = registries.sbomer("upgrade", root.path(), &[]);
+    let said = text(&output.stdout);
+    assert!(said.contains("cargo/leaf: 1.0.0 -> 1.2.0 (direct)"), "{said}");
+    assert_accepted(&registries, &root);
+}
+
+#[test]
+fn a_toolchain_above_the_copy_is_not_read() {
+    let (root, registries) = (project(&[]), registries(true));
+    let above = tempfile::tempdir().unwrap();
+    std::fs::write(above.path().join("rust-toolchain"), "../evil\n").unwrap();
+    let mut sbomer = Command::new(env!("CARGO_BIN_EXE_sbomer"));
+    sbomer
+        .env("PATH", registries.search_path())
+        .env("TMPDIR", above.path())
+        .arg("upgrade")
+        .arg("--root")
+        .arg(root.path());
+    let output = sbomer.output().unwrap();
+    assert_eq!(text(&output.stdout).matches("rust-toolchain too: set TMPDIR").count(), 2, "{}", text(&output.stdout));
 }

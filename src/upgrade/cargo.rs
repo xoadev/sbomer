@@ -7,8 +7,8 @@ use crate::registry::Stop;
 use crate::tool::Copy;
 use crate::tracked;
 use regex::Regex;
-use std::collections::BTreeSet;
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 use toml::{Table, Value};
 
@@ -28,15 +28,13 @@ pub fn update(job: &Job) -> Result<Updated, Stop> {
     let folder = Path::new(job.file).parent().unwrap_or(Path::new(""));
     let toolchain = settings(job, folder)?;
     let copy = Copy::new()?;
-    for file in tracked::files(job.root)? {
-        if tracked::name(&file) == "Cargo.toml" {
-            let text = job.read(&file)?;
-            check_manifest(&file, &text)?;
-            copy.write(&file, &text)?;
-        } else if Path::new(&file).extension().is_some_and(|extension| extension == "rs") {
-            // Cargo looks for the files of each target, and does not read them.
-            copy.write(&file, "")?;
-        }
+    let tracked = tracked::files(job.root)?;
+    for (file, text) in manifests(job, folder, &tracked)? {
+        copy.write(&file, &text)?;
+    }
+    for file in tracked.iter().filter(|file| file.ends_with(".rs")) {
+        // Cargo looks for the files of each target, and does not read them.
+        copy.write(file, "")?;
     }
     copy.write(job.file, job.text)?;
 
@@ -68,7 +66,75 @@ pub fn update(job: &Job) -> Result<Updated, Stop> {
         copy.write(job.file, job.text)?;
     }
     cargo(&["update", "--workspace", "--locked"].map(str::to_owned))?;
-    Ok(Updated { text: copy.read(job.file)? })
+    // Without the wait, it has no way to keep it for what a fix needs.
+    let now = job.now;
+    Ok(Updated { text: copy.read(job.file)?, unwaited: Box::new(move |_, _| now) })
+}
+
+/// The manifests of the workspace of a lockfile, with their text: the one beside it, its members, and what they ask for
+/// by its path. Any other of the repository says nothing of the lockfile.
+fn manifests(job: &Job, folder: &Path, tracked: &[String]) -> Result<BTreeMap<String, String>, Stop> {
+    let mut found = BTreeMap::new();
+    let mut pending = vec![folder.to_owned()];
+    while let Some(folder) = pending.pop() {
+        let file = folder.join("Cargo.toml").to_string_lossy().into_owned();
+        if found.contains_key(&file) {
+            continue;
+        }
+        let text = job.read(&file)?;
+        let manifest = table(&file, &text)?;
+        let inside = |path: &str| inside(&folder, path).ok_or_else(|| out_of_the_repository(&file, path));
+        if let Some(name) = foreign(&manifest) {
+            return Err(Stop::Left(format!("in {file}, `{name}` does not come from crates.io")));
+        }
+        for path in paths(&manifest) {
+            pending.push(inside(&path)?);
+        }
+        let workspace = manifest.get("workspace");
+        let list = |name: &str| {
+            let list = workspace.and_then(|workspace| workspace.get(name)?.as_array()).into_iter().flatten();
+            list.filter_map(Value::as_str).map(inside).collect::<Result<Vec<_>, _>>()
+        };
+        let (members, excluded) = (list("members")?, list("exclude")?);
+        for file in tracked.iter().filter(|file| tracked::name(file) == "Cargo.toml") {
+            let folder = Path::new(file).parent().unwrap_or(Path::new(""));
+            let is_excluded = excluded.iter().any(|excluded| folder.starts_with(excluded));
+            if !is_excluded && members.iter().any(|member| matches(member, folder)) {
+                pending.push(folder.to_owned());
+            }
+        }
+        if let Some(root) = manifest.get("package").and_then(|package| package.get("workspace")?.as_str()) {
+            inside(root)?;
+        }
+        found.insert(file, text);
+    }
+    Ok(found)
+}
+
+fn out_of_the_repository(file: &str, path: &str) -> Stop {
+    Stop::Left(format!("{file} names `{path}`, which is out of the repository"))
+}
+
+/// A path from a folder of the repository, both without links, when it stays inside.
+fn inside(folder: &Path, path: &str) -> Option<PathBuf> {
+    let mut inside = folder.to_owned();
+    for part in Path::new(path).components() {
+        match part {
+            Component::CurDir => {}
+            Component::Normal(part) => inside.push(part),
+            Component::ParentDir if inside.pop() => {}
+            _ => return None,
+        }
+    }
+    Some(inside)
+}
+
+/// Whether a folder is one of those of `members`, which can have a `*`.
+fn matches(member: &Path, folder: &Path) -> bool {
+    let written = regex::escape(&member.to_string_lossy());
+    let written =
+        written.replace(r"\*\*/", "(?:.*/)?").replace(r"\*\*", ".*").replace(r"\*", "[^/]*").replace(r"\?", "[^/]");
+    Regex::new(&format!("^{written}$")).is_ok_and(|member| member.is_match(&folder.to_string_lossy()))
 }
 
 /// The packages to move, as Cargo names them: none means all.
@@ -135,35 +201,36 @@ fn channel(file: &str, text: &str) -> Result<String, Stop> {
         .ok_or_else(|| Stop::Left(format!("the toolchain of {file} is not a version nor a channel of Rust")))
 }
 
-fn check_manifest(file: &str, text: &str) -> Result<(), Stop> {
-    match foreign(&Value::Table(table(file, text)?)) {
-        Some(name) => Err(Stop::Left(format!("in {file}, `{name}` does not come from crates.io"))),
-        None => Ok(()),
+/// What each table of dependencies has, wherever it is: in the package, in the workspace, for a platform or as a patch.
+/// Cargo takes their names with an underscore too.
+fn dependencies(table: &Table) -> Vec<(&String, &Table)> {
+    let mut found = Vec::new();
+    for (key, value) in table {
+        let Some(inside) = value.as_table() else { continue };
+        let tables = || inside.iter().filter_map(|(name, value)| Some((name, value.as_table()?)));
+        match key.replace('_', "-").as_str() {
+            "dependencies" | "dev-dependencies" | "build-dependencies" | "replace" => found.extend(tables()),
+            "patch" => found.extend(
+                tables()
+                    .flat_map(|(_, source)| source.iter().filter_map(|(name, value)| Some((name, value.as_table()?)))),
+            ),
+            "workspace" => found.extend(dependencies(inside)),
+            "target" => found.extend(tables().flat_map(|(_, platform)| dependencies(platform))),
+            _ => {}
+        }
     }
+    found
 }
 
-/// A dependency that does not come from crates.io, in any table of them.
-fn foreign(value: &Value) -> Option<String> {
-    let table = value.as_table()?;
-    table.iter().find_map(|(key, value)| {
-        let inside = value.as_table()?;
-        let is_foreign = |dependency: &Value| {
-            dependency.as_table().is_some_and(|dependency| FOREIGN.iter().any(|key| dependency.contains_key(*key)))
-        };
-        let dependencies =
-            || inside.iter().find(|(_, dependency)| is_foreign(dependency)).map(|(name, _)| name.clone());
-        match key.as_str() {
-            "dependencies" | "dev-dependencies" | "build-dependencies" | "replace" => dependencies(),
-            "patch" => inside.values().find_map(|source| {
-                let patched = source.as_table()?.iter().find(|(_, dependency)| is_foreign(dependency))?;
-                Some(patched.0.clone())
-            }),
-            "workspace" | "target" => foreign(value),
-            // Each platform inside `target`.
-            _ if inside.keys().any(|key| key.ends_with("dependencies")) => foreign(value),
-            _ => None,
-        }
-    })
+/// A dependency that does not come from crates.io.
+fn foreign(manifest: &Table) -> Option<&String> {
+    let mut dependencies = dependencies(manifest).into_iter();
+    dependencies.find(|(_, asked)| FOREIGN.iter().any(|key| asked.contains_key(*key))).map(|(name, _)| name)
+}
+
+fn paths(manifest: &Table) -> Vec<String> {
+    let paths = dependencies(manifest).into_iter().filter_map(|(_, asked)| asked.get("path")?.as_str());
+    paths.map(str::to_owned).collect()
 }
 
 #[cfg(test)]
@@ -187,16 +254,33 @@ mod tests {
     }
 
     #[test]
+    fn a_member_is_found_by_its_pattern() {
+        for (member, folder, is_member) in [
+            ("crates/*", "crates/a", true),
+            ("crates/*", "crates/a/b", false),
+            ("crates/**", "crates/a/b", true),
+            ("a", "a", true),
+            ("a", "ab", false),
+        ] {
+            assert_eq!(matches(Path::new(member), Path::new(folder)), is_member, "{member} {folder}");
+        }
+        assert_eq!(inside(Path::new("a/b"), "../c"), Some(PathBuf::from("a/c")));
+        assert_eq!((inside(Path::new("a"), "../../c"), inside(Path::new("a"), "/c")), (None, None));
+    }
+
+    #[test]
     fn a_dependency_out_of_crates_io_is_found_wherever_it_is() {
         for table in [
             "[dependencies]\na = {git = \"https://h.example/a\"}",
             "[workspace.dependencies]\na = {version = \"1\", registry = \"b\"}",
             "[target.'cfg(unix)'.build-dependencies.a]\ngit = \"ext::evil\"",
+            "[build_dependencies]\na = {git = \"https://h.example/a\"}",
+            "[dev_dependencies.a]\nregistry-index = \"https://h.example/a\"",
             "[patch.crates-io]\na = {git = \"https://h.example/a\"}",
         ] {
-            assert!(check_manifest("Cargo.toml", table).is_err(), "{table}");
+            assert!(foreign(&toml::from_str(table).unwrap()).is_some(), "{table}");
         }
         let usual = "[dependencies]\ngit = \"1\"\na = {path = \"../a\"}\n[features]\ngit = []\n[package.metadata.a]\ngit = \"b\"";
-        assert!(check_manifest("Cargo.toml", usual).is_ok());
+        assert!(foreign(&toml::from_str(usual).unwrap()).is_none());
     }
 }

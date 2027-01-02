@@ -14,6 +14,7 @@ use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::path::Path;
+use time::OffsetDateTime;
 
 pub const WAIT_IN_DAYS: u64 = 7;
 
@@ -60,8 +61,13 @@ impl Job<'_> {
     }
 }
 
+/// Of a package, by its name and its version.
+pub type Is = Box<dyn Fn(&str, &str) -> bool>;
+
 pub struct Updated {
     pub text: String,
+    /// Whether a version of a package can be younger than a week.
+    pub unwaited: Is,
 }
 
 /// Those of one package that a lockfile has.
@@ -123,6 +129,10 @@ pub fn registry(file: &str) -> Option<Registry> {
     }
 }
 
+fn not_yet() -> Stop {
+    Stop::Left("sbomer does not move this lockfile yet".to_owned())
+}
+
 pub fn tool_failed(tool: &str, trouble: Trouble) -> Stop {
     Stop::Failed(match trouble {
         Trouble::NotInstalled => format!("{tool} is not installed, or not in the PATH"),
@@ -132,7 +142,7 @@ pub fn tool_failed(tool: &str, trouble: Trouble) -> Stop {
 
 /// The packages of a lockfile, if all come from the registry of their kind.
 pub fn read(file: &str, text: &str) -> Result<Contents, Stop> {
-    let registry = registry(file).ok_or_else(|| Stop::Left("sbomer does not move this lockfile yet".to_owned()))?;
+    let registry = registry(file).ok_or_else(not_yet)?;
     let mut packages = Packages::default();
     lockfile::read(file, text, &HashMap::new(), &mut packages)?;
     let own = package::purl("cargo", "a", None, &[("download_url", LOCAL)])?;
@@ -161,16 +171,32 @@ pub fn read(file: &str, text: &str) -> Result<Contents, Stop> {
     Ok(Contents { versions })
 }
 
-/// The packages with a new version that is older than each of those that it takes the place of.
+/// The packages where a version gives its place to an older one: the newest of its own line goes back, or all do.
 pub fn lowered(before: &BTreeMap<String, Versions>, after: &BTreeMap<String, Versions>) -> BTreeSet<String> {
-    let parse = |version: &String| Version::parse(version).ok();
+    let parse = |versions: &Versions| -> BTreeSet<Version> {
+        versions.numbers.iter().filter_map(|version| Version::parse(version).ok()).collect()
+    };
     let is_lowered = |(name, after): &(&String, &Versions)| {
         let Some(before) = before.get(*name) else { return false };
-        let gone: Vec<_> = before.numbers.difference(&after.numbers).filter_map(parse).collect();
-        let mut new = after.numbers.difference(&before.numbers).filter_map(parse);
-        !gone.is_empty() && new.any(|new| gone.iter().all(|gone| new < *gone))
+        let (before, after) = (parse(before), parse(after));
+        let gone: Vec<_> = before.difference(&after).collect();
+        let goes_back = |gone: &&Version| {
+            let newest = after.iter().filter(|version| line(version) == line(gone)).max();
+            newest.is_some_and(|newest| newest < *gone)
+        };
+        let all_go_back = || after.difference(&before).any(|new| gone.iter().all(|gone| new < *gone));
+        !gone.is_empty() && (gone.iter().any(goes_back) || all_go_back())
     };
     after.iter().filter(is_lowered).map(|(name, _)| name.clone()).collect()
+}
+
+/// The versions that can take the place of another: those with the same first number that is not zero.
+fn line(version: &Version) -> (u64, u64, u64) {
+    match (version.major, version.minor) {
+        (0, 0) => (0, 0, version.patch),
+        (0, minor) => (0, minor, 0),
+        (major, _) => (major, 0, 0),
+    }
 }
 
 /// Works out a lockfile, and says what happens to it and its new text when it changes.
@@ -195,21 +221,21 @@ pub fn upgrade(job: &Job, wait: Wait, network: &mut Network) -> (LockfileRow, Op
 }
 
 fn moved(job: &Job, wait: Wait, network: &mut Network) -> Result<(Vec<PackageRow>, String), Stop> {
-    let text = if job.before.keys().any(|name| job.wants(name)) {
-        let Updated { text } = match registry(job.file) {
-            Some(Registry::Cargo) => cargo::update(job)?,
+    let registry = registry(job.file).ok_or_else(not_yet)?;
+    let (text, unwaited) = if job.before.keys().any(|name| job.wants(name)) {
+        let Updated { text, unwaited } = match registry {
+            Registry::Cargo => cargo::update(job)?,
             _ => pnpm::update(job)?,
         };
-        text
+        (text, unwaited)
     } else {
-        job.text.to_owned()
+        (job.text.to_owned(), Box::new(|_: &str, _: &str| false) as Is)
     };
     let after = read(job.file, &text)?.versions;
     let lowered = lowered(job.before, &after);
     if !lowered.is_empty() {
         return Err(Stop::Left(format!("its tool goes back to an older {}", Vec::from_iter(lowered).join(", "))));
     }
-    let registry = registry(job.file).expect("it has been read");
     let none = Versions::default();
     let names: BTreeSet<&String> = job.before.keys().chain(after.keys()).collect();
     let mut rows = Vec::new();
@@ -228,12 +254,18 @@ fn moved(job: &Job, wait: Wait, network: &mut Network) -> Result<(Vec<PackageRow
             continue;
         };
         let new: BTreeSet<String> = to.numbers.difference(&from.numbers).cloned().collect();
+        let dates = if new.is_empty() { HashMap::new() } else { source.dates(network)? };
+        for version in new.iter().filter(|version| !unwaited(name, version)) {
+            if let Some(reason) = Wait::a_week().refuses(dates.get(version).copied()) {
+                return Err(Stop::Left(format!("its tool takes {source} {version}, which {reason}")));
+            }
+        }
         let (status, reason) = match status {
             PackageStatus::UpToDate => match not_taken(&source, to, wait, network)? {
                 Some(reason) => (PackageStatus::Left, Some(reason)),
                 None => (status, None),
             },
-            _ if job.now && !new.is_empty() => (status, Some(ages(&source, &new, wait, network)?)),
+            _ if job.now && !new.is_empty() => (status, Some(ages(&new, &dates, wait))),
             _ => (status, None),
         };
         rows.push(PackageRow {
@@ -272,10 +304,9 @@ fn not_taken(source: &Source, here: &Versions, wait: Wait, network: &mut Network
 }
 
 /// When each new version is from.
-fn ages(source: &Source, versions: &BTreeSet<String>, wait: Wait, network: &mut Network) -> Result<String, Stop> {
-    let offer = source.offer(network)?;
-    let ages = versions.iter().map(|version| format!("{version} is {}", wait.age(offer.published(version))));
-    Ok(ages.collect::<Vec<_>>().join(", "))
+fn ages(versions: &BTreeSet<String>, dates: &HashMap<String, OffsetDateTime>, wait: Wait) -> String {
+    let ages = versions.iter().map(|version| format!("{version} is {}", wait.age(dates.get(version).copied())));
+    ages.collect::<Vec<_>>().join(", ")
 }
 
 impl LockfileRow {
@@ -317,5 +348,30 @@ impl fmt::Display for PackageRow {
             formatter.write_str(" (direct)")?;
         }
         self.reason.iter().try_for_each(|reason| write!(formatter, ": {reason}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_version_is_compared_with_those_of_its_line() {
+        for (before, after, is_lowered) in [
+            (&["1.0.5", "2.0.3"][..], &["1.0.6", "2.0.2"][..], true),
+            (&["1.0.5", "2.0.3"], &["1.0.4", "3.0.0"], true),
+            (&["0.1.5"], &["0.1.4", "0.2.0"], true),
+            (&["2.0.3"], &["1.9.0"], true),
+            (&["1.0.5", "2.0.3"], &["1.0.6", "2.0.4"], false),
+            (&["1.0.5", "2.0.3"], &["1.0.5"], false),
+            (&["1.0.5", "2.0.3"], &["1.0.6", "3.0.0"], false),
+            (&["1.0.5"], &["1.0.5", "0.9.0"], false),
+        ] {
+            let of = |versions: &[&str]| {
+                let numbers = versions.iter().map(|version| (*version).to_owned()).collect();
+                BTreeMap::from([("a".to_owned(), Versions { numbers, ..Versions::default() })])
+            };
+            assert_eq!(!lowered(&of(before), &of(after)).is_empty(), is_lowered, "{before:?} {after:?}");
+        }
     }
 }
