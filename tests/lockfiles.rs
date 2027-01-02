@@ -907,6 +907,12 @@ fn a_version_whose_peers_do_not_fit_is_left() {
                 (("2.0.0", Some(20)), &[("peer:duo-host", "^2.0.0")]),
             ],
         ),
+        // Of two families, and only the peers say that they go together.
+        ("linter", &major),
+        (
+            "parser",
+            &[(("1.0.0", Some(99)), &[("peer:linter", "^1.0.0")]), (("2.0.0", Some(20)), &[("peer:linter", "^2.0.0")])],
+        ),
         ("fixed", &major),
         ("user", &[(("1.0.0", Some(99)), &[("peer:fixed", "^1.0.0")])]),
         (
@@ -917,7 +923,7 @@ fn a_version_whose_peers_do_not_fit_is_left() {
     if !checks_peers(&new) {
         return;
     }
-    let names = ["alone", "needs", "duo-host", "duo-plugin", "fixed", "user", "broken"];
+    let names = ["alone", "needs", "duo-host", "duo-plugin", "linter", "parser", "fixed", "user", "broken"];
     let names: Vec<_> = names.iter().map(|name| format!("\"{name}\": \"1.0.0\"")).collect();
     let manifest = format!("{{\"dependencies\": {{{}}}}}", names.join(", "));
     let root = workspace(&[(".", &manifest)], "packages: [.]\nautoInstallPeers: false\n", &old);
@@ -928,6 +934,7 @@ fn a_version_whose_peers_do_not_fit_is_left() {
         "  left: npm/fixed: 1.0.0: 2.0.0 does not fit: its peers do not fit: fixed does not fit for user\n",
         "  upgraded to another major: npm/duo-host: 1.0.0 -> 2.0.0 (direct) in package.json:1, together with npm/duo-plugin\n",
         "  upgraded to another major: npm/duo-plugin: 1.0.0 -> 2.0.0 (direct) in package.json:1, together with npm/duo-host\n",
+        "  upgraded to another major: npm/linter: 1.0.0 -> 2.0.0 (direct) in package.json:1, together with npm/parser\n",
         // What was wrong before is not a reason.
         "  upgraded: npm/broken: 1.0.0 -> 1.1.0 (direct) in package.json:1\n",
     ] {

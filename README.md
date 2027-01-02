@@ -321,9 +321,9 @@ version to be a week old without losing what is there. Any other lockfile is lef
 - **Direct packages with an exact version** (`1.2.3` in a `package.json` or in a catalog, `=1.2.3`
   in a `Cargo.toml`) go to the newest one by the rules of any other name, in every manifest at once.
   First those that are not a major, all together, and then each major on its own; one that does not
-  fit is tried with those whose name starts the same, and stays if it still does not. In pnpm, a
-  version whose peers do not fit stays too, and every major does with a pnpm before 11, which cannot
-  say it.
+  fit is tried with those that its peers name and those whose name starts the same, and stays if it
+  still does not. In pnpm, a version whose peers do not fit stays too, and every major does with a
+  pnpm before 11, which cannot say it.
 - **What is there and is not a week old yet stays**, and does not stop the others.
 - **Nothing goes back**: the lockfile is left if somebody that is still there gets an older version
   than before. Two cases are only said, in a line that starts with `goes back`, with who gets it:

@@ -1,7 +1,7 @@
 //! `pnpm-lock.yaml`. pnpm runs code that its configuration names, so the copy only has the settings that are known not to
 //! be that, written again by sbomer, and a lockfile with any other is left.
 
-use super::exact::{Exact, Project};
+use super::exact::{Exact, Project, Unmet};
 use super::lockfile::{Job, WAIT_IN_DAYS, tool_failed};
 use crate::document::{self, Format};
 use crate::number::Number;
@@ -220,7 +220,7 @@ impl Project for Pnpm<'_> {
         Ok(self.copy.write(self.job.file, lockfile)?)
     }
 
-    fn peers(&self) -> Option<BTreeSet<String>> {
+    fn peers(&self) -> Option<BTreeSet<Unmet>> {
         let arguments = ["peers", "check", "--json", "--lockfile-only"].map(str::to_owned);
         // It fails when there is one that does not fit.
         let output = self.copy.output(&self.folder, "pnpm", &arguments, &[]).ok()?;
@@ -265,21 +265,24 @@ fn exacts_in(
 }
 
 /// Each peer that does not fit: who asks for it, and in which package of the workspace.
-fn peer_issues(said: &Value) -> Option<BTreeSet<String>> {
+fn peer_issues(said: &Value) -> Option<BTreeSet<Unmet>> {
     let mut issues = BTreeSet::new();
     for (importer, kinds) in said.as_object()? {
         for (kind, verb) in [("bad", "does not fit"), ("missing", "is missing")] {
             for (peer, asked) in kinds[kind].as_object()? {
                 for asked in asked.as_array()?.iter().filter(|asked| asked["optional"] != true) {
                     let parents = asked["parents"].as_array()?.iter().filter_map(|parent| parent["name"].as_str());
-                    let parents = parents.collect::<Vec<_>>().join(" > ");
+                    let parents: Vec<_> = parents.map(str::to_owned).collect();
                     let place = if importer == "." { String::new() } else { format!(" in {importer}") };
-                    issues.insert(format!("{peer} {verb} for {parents}{place}"));
+                    let said = format!("{peer} {verb} for {}{place}", parents.join(" > "));
+                    issues.insert(Unmet { said, names: parents.into_iter().chain([peer.clone()]).collect() });
                 }
             }
         }
         for conflict in kinds["conflicts"].as_array()? {
-            issues.insert(format!("{} has no version that fits all", conflict.as_str()?));
+            let peer = conflict.as_str()?;
+            let said = format!("{peer} has no version that fits all");
+            issues.insert(Unmet { said, names: BTreeSet::from([peer.to_owned()]) });
         }
     }
     Some(issues)

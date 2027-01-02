@@ -1,6 +1,6 @@
 //! `Cargo.lock`. Cargo runs what its configuration names, which does not go to the copy, and nothing of a package.
 
-use super::exact::{Exact, Project};
+use super::exact::{Exact, Project, Unmet};
 use super::lockfile::{Job, WAIT_IN_DAYS, read, steps_back, tool_failed};
 use crate::document::{self, Format};
 use crate::number::Number;
@@ -117,7 +117,7 @@ impl Project for Cargo<'_> {
     }
 
     /// Cargo has none: two versions that do not fit are an error.
-    fn peers(&self) -> Option<BTreeSet<String>> {
+    fn peers(&self) -> Option<BTreeSet<Unmet>> {
         Some(BTreeSet::new())
     }
 

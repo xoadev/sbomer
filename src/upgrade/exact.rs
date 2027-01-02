@@ -14,6 +14,9 @@ use std::ops::Range;
 /// How many times a tool is asked whether some versions fit, so that a manifest with many that do not ends soon.
 const MOST_TRIES: usize = 40;
 
+/// How many peers that do not fit are said.
+const MOST_SAID: usize = 3;
+
 const NOT_TRIED: &str = "there are too many that do not fit to try it";
 
 /// Where a manifest asks for a package with an exact version.
@@ -23,6 +26,15 @@ pub struct Exact {
     /// Of the version alone.
     pub bytes: Range<usize>,
     pub version: String,
+}
+
+/// What is asked of a peer and is not there.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Unmet {
+    /// In words that do not change with the versions.
+    pub said: String,
+    /// The peer, and who asks for it.
+    pub names: BTreeSet<String>,
 }
 
 /// A copy of what the tool of a lockfile needs, where it is run.
@@ -39,9 +51,8 @@ pub trait Project {
 
     fn restore(&self, lockfile: &str) -> Result<(), Stop>;
 
-    /// What is asked of a peer and is not there, in words that do not change with the versions. None when the tool cannot
-    /// say it.
-    fn peers(&self) -> Option<BTreeSet<String>>;
+    /// None when the tool cannot say it.
+    fn peers(&self) -> Option<BTreeSet<Unmet>>;
 
     /// Whether a version of a package can be younger than a week.
     fn is_unwaited(&self, name: &str, version: &str) -> bool;
@@ -112,7 +123,7 @@ pub fn upgrade(
         left: MOST_TRIES,
     };
     let refused = trials.halve(minors)?;
-    trials.take_families(refused, &mut outcomes, false)?;
+    trials.take_together(refused, &mut outcomes, false)?;
     if trials.peers.is_some() {
         let mut refused = Vec::new();
         for major in majors {
@@ -120,7 +131,7 @@ pub fn upgrade(
                 refused.push(Refused { step: major, reason, taken: trials.taken.len() });
             }
         }
-        trials.take_families(refused, &mut outcomes, true)?;
+        trials.take_together(refused, &mut outcomes, true)?;
     } else {
         for (name, number) in majors {
             let reason =
@@ -190,34 +201,47 @@ struct Trials<'job> {
     exacts: &'job BTreeMap<String, Vec<Exact>>,
     taken: BTreeMap<String, Number>,
     /// Those that do not fit before anything moves, which are not a reason to refuse a version.
-    peers: Option<BTreeSet<String>>,
+    peers: Option<BTreeSet<Unmet>>,
     /// What has gone back before any exact version moves, which is looked at apart.
     back: BTreeSet<Back>,
     /// How many times the tool can still be asked.
     left: usize,
 }
 
+#[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct Refusal {
+    said: String,
+    /// The packages that it does not fit with, when the tool says them.
+    with: BTreeSet<String>,
+}
+
+impl From<String> for Refusal {
+    fn from(said: String) -> Self {
+        Refusal { said, with: BTreeSet::new() }
+    }
+}
+
 /// A version that does not fit, and why.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Refused {
     step: Step,
-    reason: String,
+    reason: Refusal,
     /// How many had been taken then: with more, it can fit.
     taken: usize,
 }
 
 impl Trials<'_> {
     /// Takes some versions with those before, all or none. Otherwise, it says why they do not fit.
-    fn take(&mut self, steps: &[Step]) -> Result<Option<String>, Stop> {
+    fn take(&mut self, steps: &[Step]) -> Result<Option<Refusal>, Stop> {
         let Some(left) = self.left.checked_sub(1) else {
-            return Ok(Some(NOT_TRIED.to_owned()));
+            return Ok(Some(NOT_TRIED.to_owned().into()));
         };
         self.left = left;
         let lockfile = self.project.lockfile()?;
         let manifests = self.manifests(&steps.iter().cloned().collect())?;
         let refusal = match self.project.apply(&manifests) {
             Ok(()) => self.refusal(steps)?,
-            Err(Stop::Left(reason) | Stop::Failed(reason)) => Some(reason),
+            Err(Stop::Left(reason) | Stop::Failed(reason)) => Some(reason.into()),
         };
         if refusal.is_some() {
             self.project.restore(&lockfile)?;
@@ -228,26 +252,30 @@ impl Trials<'_> {
     }
 
     /// Why what the tool accepts is not taken.
-    fn refusal(&mut self, steps: &[Step]) -> Result<Option<String>, Stop> {
+    fn refusal(&mut self, steps: &[Step]) -> Result<Option<Refusal>, Stop> {
         let after = read(self.job.file, &self.project.lockfile()?)?;
         let is_there = |(name, number): &&Step| {
             let numbers = after.versions.get(name).into_iter().flat_map(|versions| &versions.numbers);
             numbers.filter_map(|version| Number::without_build(version)).any(|there| there == *number)
         };
         if let Some((name, number)) = steps.iter().find(|step| !is_there(step)) {
-            return Ok(Some(format!("the lockfile does not take {name} {number}")));
+            return Ok(Some(format!("the lockfile does not take {name} {number}").into()));
         }
         let back = steps_back(self.job.before, &after);
         if let Some(back) = back.difference(&self.back).next() {
-            return Ok(Some(format!("it takes {} back from {} to {}", back.name, back.from, back.to)));
+            return Ok(Some(format!("it takes {} back from {} to {}", back.name, back.from, back.to).into()));
         }
         let registry = registry(self.job.file).expect("it has been read");
         if let Some(reason) = lost_fix(self.job.before, &after, registry, self.network)? {
-            return Ok(Some(reason));
+            return Ok(Some(reason.into()));
         }
         let (Some(before), Some(now)) = (&self.peers, self.project.peers()) else { return Ok(None) };
-        let new: Vec<_> = now.difference(before).cloned().collect();
-        Ok((!new.is_empty()).then(|| format!("its peers do not fit: {}", new.join(", "))))
+        let new: Vec<_> = now.difference(before).collect();
+        let shown = new.iter().take(MOST_SAID).map(|unmet| unmet.said.as_str()).collect::<Vec<_>>().join(", ");
+        let more = new.len().saturating_sub(MOST_SAID);
+        let said = if more == 0 { shown } else { format!("{shown} and {more} more") };
+        let with = new.iter().flat_map(|unmet| unmet.names.clone()).collect();
+        Ok((!new.is_empty()).then(|| Refusal { said: format!("its peers do not fit: {said}"), with }))
     }
 
     /// Takes as many as it can, by halves, in the order of their names, which leaves near those that go together.
@@ -261,7 +289,7 @@ impl Trials<'_> {
             let Some(reason) = self.take(&steps)? else { continue };
             if steps.len() == 1 || self.left == 0 {
                 let taken = self.taken.len();
-                let reason = if steps.len() == 1 { reason } else { NOT_TRIED.to_owned() };
+                let reason = if steps.len() == 1 { reason } else { NOT_TRIED.to_owned().into() };
                 refused.extend(steps.into_iter().map(|step| Refused { step, reason: reason.clone(), taken }));
             } else {
                 let second = steps.split_off(steps.len() / 2);
@@ -272,33 +300,65 @@ impl Trials<'_> {
         Ok(refused)
     }
 
-    /// Tries again those that do not fit alone, with the others of their family and with what has been taken since, and
-    /// says why the rest stays.
-    fn take_families(
+    /// Tries again those that do not fit alone: with those that they do not fit with, and then only with the others of
+    /// their family and with what has been taken since. It says why the rest stays.
+    fn take_together(
         &mut self,
         refused: Vec<Refused>,
         outcomes: &mut BTreeMap<String, Outcome>,
         are_majors: bool,
     ) -> Result<(), Stop> {
-        let mut families: BTreeMap<String, Vec<Refused>> = BTreeMap::new();
-        for refused in refused {
-            families.entry(family(&refused.step.0).to_owned()).or_default().push(refused);
-        }
-        for family in families.into_values() {
-            let steps: Vec<Step> = family.iter().map(|refused| refused.step.clone()).collect();
-            let can_fit = steps.len() > 1 || family[0].taken < self.taken.len();
-            let fits = can_fit && self.take(&steps)?.is_none();
-            for Refused { step: (name, number), reason, .. } in family {
-                let outcome = outcomes.entry(name.clone()).or_default();
-                if !fits {
-                    outcome.reason = Some(format!("{number} does not fit: {reason}"));
-                } else if are_majors {
-                    let others = steps.iter().map(|(other, _)| other.clone()).filter(|other| *other != name);
-                    outcome.together = others.collect();
+        let is_family = |one: &Refused, other: &Refused| family(&one.step.0) == family(&other.step.0);
+        let fits_with = |one: &Refused, other: &Refused| one.reason.with.contains(&other.step.0);
+        let is_related =
+            |one: &Refused, other: &Refused| fits_with(one, other) || fits_with(other, one) || is_family(one, other);
+        for related in groups(refused, is_related) {
+            let families = groups(related.clone(), is_family);
+            let all =
+                if families.len() > 1 { self.take_group(&related, outcomes, are_majors)? } else { Group::NotTried };
+            if matches!(all, Group::Fits) {
+                continue;
+            }
+            for family in families {
+                let own = self.take_group(&family, outcomes, are_majors)?;
+                if matches!(own, Group::Fits) {
+                    continue;
+                }
+                for Refused { step: (name, number), reason, .. } in &family {
+                    // With more of them, what is left is why none fits.
+                    let reason = match (&all, &own) {
+                        (Group::Refused(said), _) => format!("nor with {}: {said}", others(&related, name)),
+                        (_, Group::Refused(said)) => format!("nor with {}: {said}", others(&family, name)),
+                        _ => reason.said.clone(),
+                    };
+                    let separator = if reason.starts_with("nor ") { ", " } else { ": " };
+                    let reason = format!("{number} does not fit{separator}{reason}");
+                    outcomes.entry(name.clone()).or_default().reason = Some(reason);
                 }
             }
         }
         Ok(())
+    }
+
+    /// Takes all of a group at once, unless it is one alone that nothing new can make fit.
+    fn take_group(
+        &mut self,
+        group: &[Refused],
+        outcomes: &mut BTreeMap<String, Outcome>,
+        are_majors: bool,
+    ) -> Result<Group, Stop> {
+        let steps: Vec<Step> = group.iter().map(|refused| refused.step.clone()).collect();
+        if steps.len() == 1 && group[0].taken == self.taken.len() {
+            return Ok(Group::NotTried);
+        }
+        if let Some(Refusal { said, .. }) = self.take(&steps)? {
+            return Ok(if steps.len() > 1 { Group::Refused(said) } else { Group::NotTried });
+        }
+        for (name, _) in steps.iter().filter(|_| are_majors) {
+            let others = steps.iter().map(|(other, _)| other.clone()).filter(|other| other != name);
+            outcomes.entry(name.clone()).or_default().together = others.collect();
+        }
+        Ok(Group::Fits)
     }
 
     /// The manifests with what has been taken and with some more.
@@ -312,6 +372,30 @@ impl Trials<'_> {
         let manifest = |(file, edits): (&str, Edits)| Ok((file.to_owned(), edited(&self.job.read(file)?, &edits)));
         edits.into_iter().map(manifest).collect()
     }
+}
+
+/// What the tool says of several versions at once.
+enum Group {
+    Fits,
+    Refused(String),
+    NotTried,
+}
+
+fn others(group: &[Refused], name: &str) -> String {
+    let others = group.iter().map(|refused| refused.step.0.as_str()).filter(|other| *other != name);
+    others.collect::<Vec<_>>().join(", ")
+}
+
+/// Those that go together, directly or through another.
+fn groups(refused: Vec<Refused>, go_together: impl Fn(&Refused, &Refused) -> bool) -> Vec<Vec<Refused>> {
+    let mut groups: Vec<Vec<Refused>> = Vec::new();
+    for one in refused {
+        let (own, others): (Vec<_>, Vec<_>) =
+            groups.into_iter().partition(|group| group.iter().any(|other| go_together(&one, other)));
+        groups = others;
+        groups.push(own.into_iter().flatten().chain([one]).collect());
+    }
+    groups
 }
 
 /// What the names of packages that go together start with: their scope, or their first word.
