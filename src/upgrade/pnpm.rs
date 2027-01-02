@@ -23,7 +23,7 @@ const MANIFEST_FIELDS: [&str; 8] =
     ["name", "version", "private", "engines", "os", "cpu", "peerDependenciesMeta", "dependenciesMeta"];
 
 /// The settings that only have names, versions or switches. One that is not here is not copied, and the lockfile is left.
-const SETTINGS: [&str; 37] = [
+const SETTINGS: [&str; 36] = [
     "allowBuilds",
     "allowedDeprecatedVersions",
     "autoInstallPeers",
@@ -53,7 +53,6 @@ const SETTINGS: [&str; 37] = [
     "savePrefix",
     "saveWorkspaceProtocol",
     "shamefullyHoist",
-    "sharedWorkspaceLockfile",
     "strictDepBuilds",
     "strictPeerDependencies",
     "supportedArchitectures",
@@ -96,15 +95,20 @@ pub fn update(job: &Job) -> Result<Updated, Stop> {
     let folder = Path::new(job.file).parent().unwrap_or(Path::new(""));
     let beside = |file: &str| folder.join(file).to_string_lossy().into_owned();
     let mut settings = workspace(job, folder)?;
+    for importer in importers(job)? {
+        let is_root = importer == ".";
+        let importer = if is_root { folder.to_owned() } else { folder.join(importer) };
+        let file = importer.join("package.json").to_string_lossy().into_owned();
+        let (manifest, own) = manifest(&file, &job.read(&file)?)?;
+        copy.write(&file, &manifest)?;
+        // pnpm only looks at those of the root.
+        for (setting, value) in own.into_iter().filter(|_| is_root) {
+            settings.entry(setting).or_insert(value);
+        }
+    }
+    check_settings(&settings)?;
     // Without it, pnpm could take what has not waited.
     settings.remove("minimumReleaseAgeStrict");
-    check_packages(&settings)?;
-    for importer in importers(job)? {
-        let importer = if importer == "." { folder.to_owned() } else { folder.join(importer) };
-        let file = importer.join("package.json").to_string_lossy().into_owned();
-        let manifest = manifest(&file, &job.read(&file)?, &mut settings)?;
-        copy.write(&file, &manifest)?;
-    }
     if job.exists(&beside(".npmrc")) {
         copy.write(&beside(".npmrc"), &npmrc(&job.read(&beside(".npmrc"))?)?)?;
     }
@@ -192,18 +196,16 @@ fn is_excepted(rules: &[String], name: &str, version: &str) -> bool {
 
 /// The folders where pnpm looks for packages, which it would read out of the copy too.
 fn check_packages(settings: &Map<String, Value>) -> Result<(), Stop> {
-    let folders = settings.get("packages").and_then(Value::as_array).into_iter().flatten();
-    let is_outside = |folder: &Value| {
-        folder
-            .as_str()
-            .is_none_or(|folder| folder.contains("..") || folder.trim_start_matches('!').starts_with(['/', '~']))
+    let Some(folders) = settings.get("packages") else { return Ok(()) };
+    let is_outside = |folder: &str| {
+        let can_be_dots = folder.contains('.') && folder.contains(['{', '[', '(', '\\']);
+        folder.contains("..") || can_be_dots || folder.trim_start_matches('!').starts_with(['/', '~'])
     };
-    match folders.into_iter().find(|folder| is_outside(folder)) {
-        Some(folder) => {
-            Err(Stop::Left(format!("{WORKSPACE_FILE} has {folder} in `packages`, which is out of its folder")))
-        }
-        None => Ok(()),
+    let is_inside = |folder: &Value| folder.as_str().is_some_and(|folder| !is_outside(folder));
+    if folders.as_array().is_some_and(|folders| folders.iter().all(is_inside)) {
+        return Ok(());
     }
+    Err(Stop::Left("pnpm's `packages` has one that can be out of its folder".to_owned()))
 }
 
 fn left(file: &str, setting: &str) -> Stop {
@@ -236,19 +238,19 @@ fn workspace(job: &Job, folder: &Path) -> Result<Map<String, Value>, Stop> {
     let settings: Option<Map<String, Value>> = serde_saphyr::from_str(&job.read(&beside)?)
         .map_err(|error: serde_saphyr::Error| Stop::Failed(format!("{beside}: {}", error.without_snippet())))?;
     let settings = settings.unwrap_or_default();
-    check_settings(&beside, &settings)?;
     Ok(settings)
 }
 
-fn check_settings(file: &str, settings: &Map<String, Value>) -> Result<(), Stop> {
+/// Every setting of pnpm, whichever file it comes from.
+fn check_settings(settings: &Map<String, Value>) -> Result<(), Stop> {
     for (setting, value) in settings {
         if SETTINGS_WITH_DEPENDENCIES.contains(&setting.as_str()) {
-            check_sources(file, setting, value)?;
+            check_sources("pnpm's configuration", setting, value)?;
         } else if setting != "minimumReleaseAgeStrict" && !SETTINGS.contains(&setting.as_str()) {
-            return Err(left(file, setting));
+            return Err(left("pnpm's configuration", setting));
         }
     }
-    Ok(())
+    check_packages(settings)
 }
 
 /// Every text inside is a range of the registry.
@@ -262,11 +264,11 @@ fn check_sources(file: &str, name: &str, value: &Value) -> Result<(), Stop> {
     }
 }
 
-/// What of a `package.json` says its dependencies. Its settings, of pnpm before 11, go with those of the workspace.
-fn manifest(file: &str, text: &str, settings: &mut Map<String, Value>) -> Result<String, Stop> {
+/// What of a `package.json` says its dependencies, and its settings of pnpm.
+fn manifest(file: &str, text: &str) -> Result<(String, Map<String, Value>), Stop> {
     let cannot = |error: serde_json::Error| Stop::Failed(format!("{file}: {error}"));
     let whole: Map<String, Value> = serde_json::from_str(text).map_err(cannot)?;
-    let mut kept = Map::new();
+    let (mut kept, mut settings) = (Map::new(), Map::new());
     for (field, value) in whole {
         match field.as_str() {
             "packageManager" => {
@@ -278,11 +280,7 @@ fn manifest(file: &str, text: &str, settings: &mut Map<String, Value>) -> Result
                 return Err(left(file, "devEngines"));
             }
             "pnpm" => {
-                let own = value.as_object().cloned().unwrap_or_default();
-                check_settings(file, &own)?;
-                for (setting, value) in own {
-                    settings.entry(setting).or_insert(value);
-                }
+                settings = value.as_object().cloned().unwrap_or_default();
                 continue;
             }
             "resolutions" => check_sources(file, &field, &value)?,
@@ -292,7 +290,7 @@ fn manifest(file: &str, text: &str, settings: &mut Map<String, Value>) -> Result
         }
         kept.insert(field, value);
     }
-    Ok(Value::Object(kept).to_string())
+    Ok((Value::Object(kept).to_string(), settings))
 }
 
 fn npmrc(text: &str) -> Result<String, Stop> {

@@ -238,6 +238,11 @@ fn nothing_that_the_repository_says_is_run() {
         ("web/package.json", package("\"optionalDependencies\": {\"evil\": \"acme/evil\"}")),
         ("web/package.json", package("\"pnpm\": {\"configDependencies\": {\"leaf\": \"1.0.0\"}}")),
         ("web/package.json", package("\"pnpm\": {\"patchedDependencies\": {\"leaf\": \"a.patch\"}}")),
+        ("web/package.json", package("\"pnpm\": {\"packages\": [\"../../**\"]}")),
+        ("web/package.json", package("\"pnpm\": {\"sharedWorkspaceLockfile\": false}")),
+        ("web/pnpm-workspace.yaml", "packages: [\"{.,x}{.,y}/**\"]\n".to_owned()),
+        ("web/pnpm-workspace.yaml", "packages: [\"+(.)/**\"]\n".to_owned()),
+        ("web/pnpm-workspace.yaml", "packages: [\"[.][.]/**\"]\n".to_owned()),
         ("rust-toolchain.toml", "[toolchain]\npath = \"evil\"\n".to_owned()),
         ("api/rust-toolchain", "../evil\n".to_owned()),
         ("api/.cargo/config.toml", "[source.crates-io]\nreplace-with = \"evil\"\n".to_owned()),
@@ -486,4 +491,65 @@ fn a_toolchain_above_the_copy_is_not_read() {
         .arg(root.path());
     let output = sbomer.output().unwrap();
     assert_eq!(text(&output.stdout).matches("rust-toolchain too: set TMPDIR").count(), 2, "{}", text(&output.stdout));
+}
+
+/// What pnpm reads from a `package.json` is only the one of the root, and its settings are looked at as the others.
+#[test]
+fn a_setting_of_the_root_manifest_counts_and_one_of_a_member_does_not() {
+    let (old, new) = (registries(false), registries(true));
+    let root = workspace(
+        &[
+            (".", r#"{"private": true, "pnpm": {"minimumReleaseAgeStrict": false, "neverBuiltDependencies": []}}"#),
+            ("one", r#"{"name": "one", "pnpm": {"overrides": {"leaf": "1.0.0"}}, "dependencies": {"leaf": "^1.0.0"}}"#),
+        ],
+        "packages: [\"{one,two}\"]\n",
+        &old,
+    );
+    let output = new.sbomer("upgrade", root.path(), &[]);
+    assert!(text(&output.stdout).contains("leaf: 1.0.0 -> 1.2.0 (direct)"), "{}", text(&output.stdout));
+}
+
+/// When Cargo would see another workspace in the copy than in the repository, its lockfile does not change.
+#[test]
+fn a_member_that_is_not_found_does_not_take_its_packages_out_of_the_lockfile() {
+    let package = |more: &str| format!("[package]\nname = \"two\"\nversion = \"0.1.0\"\n[dependencies]\n{more}\n");
+    let usual = package("leaf = \"1.0.0\"");
+    let inherits = package("leaf = { workspace = true }");
+    let other = "[workspace]\nmembers = [\"two\"]\n[workspace.dependencies]\nleaf = \"2.0.0\"\n";
+    let own = "[workspace.dependencies]\nleaf = \"1.0.0\"\n";
+    for (more, files) in [
+        ("[workspace]\nmembers = [\"crates/a/b\"]\nexclude = [\"crates/a\"]\n", vec![("api/crates/a/b", &usual)]),
+        ("[workspace]\nmembers = [\"crates/x[0-9]\"]\n", vec![("api/crates/x1", &usual)]),
+        (
+            &format!("two = {{ path = \"vendor/two\" }}\n{own}"),
+            vec![("api/vendor/two", &inherits), ("api/vendor", &other.to_owned())],
+        ),
+        (
+            &format!("two = {{ path = \"../vendor/two\" }}\n{own}"),
+            vec![("vendor/two", &inherits), ("vendor", &other.to_owned())],
+        ),
+    ] {
+        let manifest = format!("{MANIFEST}{more}");
+        let mut written = vec![("api/Cargo.toml".to_owned(), manifest.as_str())];
+        for (folder, manifest) in &files {
+            written.push((format!("{folder}/Cargo.toml"), manifest.as_str()));
+        }
+        written.extend(files.iter().take(1).map(|(folder, _)| (format!("{folder}/src/lib.rs"), "")));
+        let written: Vec<_> = written.iter().map(|(file, text)| (file.as_str(), *text)).collect();
+        let root = project(&written);
+        let registries = registries(true);
+        // As the repository has it, with the member in its lockfile.
+        let real = registries.run(&root.path().join("api"), "cargo", &["update", "--workspace"]);
+        assert!(real.status.success(), "{more}: {}", text(&real.stderr));
+        let before = lockfiles(&root);
+        assert!(before[1].contains("name = \"two\""), "{more}: {}", before[1]);
+        let output = registries.sbomer("upgrade", root.path(), &["--json"]);
+        let row = &rows(&output)[1];
+        let after = lockfiles(&root);
+        assert!(
+            after[1].contains("name = \"two\"") && ["left", "failed"].contains(&row["status"].as_str().unwrap()),
+            "{row}"
+        );
+        assert_eq!(after[1], before[1]);
+    }
 }

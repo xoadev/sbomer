@@ -103,12 +103,36 @@ fn manifests(job: &Job, folder: &Path, tracked: &[String]) -> Result<BTreeMap<St
                 pending.push(folder.to_owned());
             }
         }
+        let root = Path::new(job.file).parent().unwrap_or(Path::new(""));
+        if folder != root
+            && let Some(other) = other_workspace(job, &folder, root)
+            && (folder.starts_with(root) || inherits(&manifest))
+        {
+            return Err(Stop::Left(format!("{file} belongs to the workspace of {other}")));
+        }
         if let Some(root) = manifest.get("package").and_then(|package| package.get("workspace")?.as_str()) {
             inside(root)?;
         }
         found.insert(file, text);
     }
     Ok(found)
+}
+
+/// The nearest workspace above a package, as Cargo looks for it, when it is not the one of the lockfile.
+fn other_workspace(job: &Job, folder: &Path, root: &Path) -> Option<String> {
+    let mut above = folder.ancestors().take_while(|above| *above != root);
+    above.find_map(|above| {
+        let file = above.join("Cargo.toml").to_string_lossy().into_owned();
+        let manifest = Some(&file).filter(|file| job.exists(file)).and_then(|file| job.read(file).ok())?;
+        table(&file, &manifest).ok()?.contains_key("workspace").then_some(file)
+    })
+}
+
+/// Whether something in a manifest is what its workspace says.
+fn inherits(manifest: &Table) -> bool {
+    manifest.iter().any(|(key, value)| {
+        (key == "workspace" && value.as_bool() == Some(true)) || value.as_table().is_some_and(inherits)
+    })
 }
 
 fn out_of_the_repository(file: &str, path: &str) -> Stop {
