@@ -4,7 +4,7 @@
 use crate::address;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use tempfile::TempDir;
 
 /// What a tool gets from the environment: how to find it and how to reach the network. No token is in it.
@@ -85,6 +85,22 @@ impl Copy {
         arguments: &[String],
         variables: &[(&str, &str)],
     ) -> Result<String, Trouble> {
+        let output = self.output(folder, program, arguments, variables)?;
+        if output.status.success() {
+            return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
+        }
+        let said = [output.stderr, output.stdout].map(|said| String::from_utf8_lossy(&said).into_owned());
+        Err(Trouble::Failed(reason(&said.join("\n"))))
+    }
+
+    /// The same, when what it prints counts although it fails.
+    pub fn output(
+        &self,
+        folder: &Path,
+        program: &str,
+        arguments: &[String],
+        variables: &[(&str, &str)],
+    ) -> Result<Output, Trouble> {
         let mut tool = Command::new(program);
         tool.args(arguments).current_dir(self.files.path().join(folder)).stdin(Stdio::null()).env_clear();
         tool.envs(PASSED.iter().filter_map(|name| Some((name, std::env::var_os(name)?))));
@@ -97,15 +113,10 @@ impl Copy {
             .env("COREPACK_ENABLE_DOWNLOAD_PROMPT", "0")
             .env("COREPACK_ENV_FILE", "0")
             .envs(variables.iter().copied());
-        let output = tool.output().map_err(|error| match error.kind() {
+        tool.output().map_err(|error| match error.kind() {
             ErrorKind::NotFound => Trouble::NotInstalled,
             _ => Trouble::Failed(error.to_string()),
-        })?;
-        if output.status.success() {
-            return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
-        }
-        let said = [output.stderr, output.stdout].map(|said| String::from_utf8_lossy(&said).into_owned());
-        Err(Trouble::Failed(reason(&said.join("\n"))))
+        })
     }
 }
 

@@ -1,15 +1,18 @@
 //! `pnpm-lock.yaml`. pnpm runs code that its configuration names, so the copy only has the settings that are known not to
 //! be that, written again by sbomer, and a lockfile with any other is left.
 
-use super::lockfile::{Job, Updated, WAIT_IN_DAYS, tool_failed};
+use super::exact::{Exact, Project};
+use super::lockfile::{Job, WAIT_IN_DAYS, tool_failed};
+use crate::document::{self, Format};
 use crate::number::Number;
 use crate::pattern::pattern;
+use crate::reference;
 use crate::registry::Stop;
 use crate::tool::{Copy, Trouble};
 use regex::Regex;
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 /// The first whose `minimumReleaseAge` can except a version. An older one waits for nothing, or for what is there too.
@@ -78,6 +81,11 @@ const NPMRC_SETTINGS: [&str; 10] = [
     "strict-peer-dependencies",
 ];
 
+/// What every command has, so that it only works out the lockfile.
+const HARMLESS: [&str; 4] =
+    ["--lockfile-only", "--ignore-scripts", "--ignore-pnpmfile", "--config.blockExoticSubdeps=true"];
+
+static EXACT: LazyLock<Regex> = LazyLock::new(|| pattern(r"^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?$"));
 static PACKAGE_MANAGER: LazyLock<Regex> =
     LazyLock::new(|| pattern(r"^pnpm@[0-9]+\.[0-9]+\.[0-9]+(?:\+sha[0-9]+\.[0-9a-f]+)?$"));
 /// A range or a tag, of the registry: it has no `:` nor `/`, which every address, folder and repository has.
@@ -87,61 +95,194 @@ static FROM_REGISTRY: LazyLock<Regex> = LazyLock::new(|| {
     pattern(&format!(r"^(?:(?:workspace:|catalog:)?{range}|npm:{name}(?:@{range})?|\${name})$"))
 });
 
-pub fn update(job: &Job) -> Result<Updated, Stop> {
-    if job.text.lines().any(|line| line.starts_with("pnpmfileChecksum:")) {
-        return Err(Stop::Left("it is made with a .pnpmfile.cjs, whose code sbomer does not run".to_owned()));
+pub struct Pnpm<'job> {
+    job: &'job Job<'job>,
+    copy: Copy,
+    folder: PathBuf,
+    /// In minutes.
+    age: u64,
+    /// The rules of what goes without the wait.
+    excluded: Vec<String>,
+}
+
+impl<'job> Pnpm<'job> {
+    pub fn new(job: &'job Job) -> Result<Self, Stop> {
+        if job.text.lines().any(|line| line.starts_with("pnpmfileChecksum:")) {
+            return Err(Stop::Left("it is made with a .pnpmfile.cjs, whose code sbomer does not run".to_owned()));
+        }
+        let folder = Path::new(job.file).parent().unwrap_or(Path::new("")).to_owned();
+        let mut pnpm = Pnpm { job, copy: Copy::new()?, folder, age: 0, excluded: Vec::new() };
+        pnpm.copy.write(job.file, job.text)?;
+        let npmrc = pnpm.beside(".npmrc");
+        if job.exists(&npmrc) {
+            pnpm.copy.write(&npmrc, &self::npmrc(&job.read(&npmrc)?)?)?;
+        }
+        let mut settings = pnpm.write(&HashMap::new())?;
+        let age = WAIT_IN_DAYS * 24 * 60;
+        pnpm.age = match settings.remove("minimumReleaseAge") {
+            None => age,
+            Some(own) => own.as_u64().ok_or_else(|| left(WORKSPACE_FILE, "minimumReleaseAge"))?.max(age),
+        };
+        pnpm.excluded = excluded(job, settings.remove("minimumReleaseAgeExclude").as_ref())?;
+        check_version(pnpm.run(&["--version"], Vec::new()))?;
+        Ok(pnpm)
     }
-    let copy = Copy::new()?;
-    let folder = Path::new(job.file).parent().unwrap_or(Path::new(""));
-    let beside = |file: &str| folder.join(file).to_string_lossy().into_owned();
-    let mut settings = workspace(job, folder)?;
-    for importer in importers(job)? {
-        let is_root = importer == ".";
-        let importer = if is_root { folder.to_owned() } else { folder.join(importer) };
-        let file = importer.join("package.json").to_string_lossy().into_owned();
-        let (manifest, own) = manifest(&file, &job.read(&file)?)?;
-        copy.write(&file, &manifest)?;
-        // pnpm only looks at those of the root.
-        for (setting, value) in own.into_iter().filter(|_| is_root) {
-            settings.entry(setting).or_insert(value);
+
+    fn beside(&self, file: &str) -> String {
+        self.folder.join(file).to_string_lossy().into_owned()
+    }
+
+    fn manifest_of(&self, importer: &str) -> String {
+        let folder = if importer == "." { self.folder.clone() } else { self.folder.join(importer) };
+        folder.join("package.json").to_string_lossy().into_owned()
+    }
+
+    /// Writes the manifests and the settings in the copy, and gives all the settings.
+    fn write(&self, changed: &HashMap<String, String>) -> Result<Map<String, Value>, Stop> {
+        let read = |file: &str| changed.get(file).map_or_else(|| self.job.read(file), |text| Ok(text.clone()));
+        let mut settings = workspace(self.job, &self.folder, read)?;
+        for importer in importers(self.job)? {
+            let file = self.manifest_of(&importer);
+            let (manifest, own) = manifest(&file, &read(&file)?)?;
+            self.copy.write(&file, &manifest)?;
+            // pnpm only looks at those of the root.
+            for (setting, value) in own.into_iter().filter(|_| importer == ".") {
+                settings.entry(setting).or_insert(value);
+            }
+        }
+        check_settings(&settings)?;
+        // Without it, pnpm could take what has not waited.
+        settings.remove("minimumReleaseAgeStrict");
+        let mut written = settings.clone();
+        // They go as arguments, with what sbomer adds.
+        written.retain(|setting, _| !["minimumReleaseAge", "minimumReleaseAgeExclude"].contains(&setting.as_str()));
+        written.entry("packages").or_insert_with(|| Value::from(vec!["."]));
+        // JSON is YAML too.
+        self.copy.write(&self.beside(WORKSPACE_FILE), &Value::Object(written).to_string())?;
+        Ok(settings)
+    }
+
+    fn run(&self, command: &[&str], more: Vec<String>) -> Result<String, Trouble> {
+        let mut arguments: Vec<String> = command.iter().map(|argument| (*argument).to_owned()).collect();
+        arguments.extend(more);
+        self.copy.run(&self.folder, "pnpm", &arguments, &[])
+    }
+
+    fn work_out(&self, command: &[&str], names: Vec<String>) -> Result<(), Stop> {
+        let mut options = vec![format!("--config.minimumReleaseAge={}", self.age)];
+        options.extend(self.excluded.iter().map(|package| format!("--config.minimumReleaseAgeExclude={package}")));
+        options.extend(names);
+        self.run(&[command, &HARMLESS].concat(), options).map_err(|trouble| tool_failed("pnpm", trouble))?;
+        let accept = ["install", "--frozen-lockfile", "--config.minimumReleaseAge=0"];
+        self.run(&[&accept[..], &HARMLESS].concat(), Vec::new()).map_err(|trouble| tool_failed("pnpm", trouble))?;
+        Ok(())
+    }
+}
+
+impl Project for Pnpm<'_> {
+    fn update(&self) -> Result<(), Stop> {
+        self.work_out(&["update", "--recursive", "--depth", "Infinity", "--no-save"], self.job.selected())
+    }
+
+    fn exacts(&self) -> Result<Vec<Exact>, Stop> {
+        let mut found = Vec::new();
+        for importer in importers(self.job)? {
+            let file = self.manifest_of(&importer);
+            let text = self.job.read(&file)?;
+            let manifest: Value =
+                serde_json::from_str(&text).map_err(|error| Stop::Failed(format!("{file}: {error}")))?;
+            for field in DEPENDENCIES.into_iter().filter(|field| *field != "peerDependencies") {
+                exacts_in(&file, &text, Format::Json, &[field], &manifest[field], &mut found)?;
+            }
+        }
+        let file = self.beside(WORKSPACE_FILE);
+        if self.job.exists(&file) {
+            let text = self.job.read(&file)?;
+            let settings = Value::Object(workspace(self.job, &self.folder, |file| self.job.read(file))?);
+            exacts_in(&file, &text, Format::Yaml, &["catalog"], &settings["catalog"], &mut found)?;
+            for (name, catalog) in settings["catalogs"].as_object().into_iter().flatten() {
+                exacts_in(&file, &text, Format::Yaml, &["catalogs", name], catalog, &mut found)?;
+            }
+        }
+        Ok(found)
+    }
+
+    fn apply(&self, manifests: &HashMap<String, String>) -> Result<(), Stop> {
+        self.write(manifests)?;
+        self.work_out(&["install", "--no-frozen-lockfile"], Vec::new())
+    }
+
+    fn lockfile(&self) -> Result<String, Stop> {
+        Ok(self.copy.read(self.job.file)?)
+    }
+
+    fn restore(&self, lockfile: &str) -> Result<(), Stop> {
+        Ok(self.copy.write(self.job.file, lockfile)?)
+    }
+
+    fn peers(&self) -> Option<BTreeSet<String>> {
+        let arguments = ["peers", "check", "--json", "--lockfile-only"].map(str::to_owned);
+        // It fails when there is one that does not fit.
+        let output = self.copy.output(&self.folder, "pnpm", &arguments, &[]).ok()?;
+        peer_issues(&serde_json::from_slice(&output.stdout).ok()?)
+    }
+
+    fn is_unwaited(&self, name: &str, version: &str) -> bool {
+        is_excepted(&self.excluded, name, version)
+    }
+}
+
+/// The dependencies of a table of a manifest that have an exact version, also by another name: `npm:name@1.2.3`.
+fn exacts_in(
+    file: &str,
+    text: &str,
+    format: Format,
+    table: &[&str],
+    dependencies: &Value,
+    found: &mut Vec<Exact>,
+) -> Result<(), Stop> {
+    for (key, asked) in dependencies.as_object().into_iter().flatten() {
+        let Some(asked) = asked.as_str() else { continue };
+        let (name, version) = match asked.strip_prefix("npm:") {
+            Some(other) => other.rsplit_once('@').filter(|(name, _)| !name.is_empty()).unwrap_or((other, "")),
+            None => (key.as_str(), asked),
+        };
+        if !EXACT.is_match(version) {
+            continue;
+        }
+        let mut path: Vec<String> = table.iter().map(|key| (*key).to_owned()).collect();
+        path.push(key.clone());
+        let bytes = document::locate(format, text, &path).map_err(|error| Stop::Failed(format!("{file}: {error}")))?;
+        let mut bytes = reference::unquoted(text, bytes);
+        // An escape would leave it in another place.
+        if text[bytes.clone()] != *asked {
+            return Err(Stop::Left(format!("{file} does not write `{key}` as it is")));
+        }
+        bytes.start = bytes.end - version.len();
+        found.push(Exact { name: name.to_owned(), file: file.to_owned(), bytes, version: version.to_owned() });
+    }
+    Ok(())
+}
+
+/// Each peer that does not fit: who asks for it, and in which package of the workspace.
+fn peer_issues(said: &Value) -> Option<BTreeSet<String>> {
+    let mut issues = BTreeSet::new();
+    for (importer, kinds) in said.as_object()? {
+        for (kind, verb) in [("bad", "does not fit"), ("missing", "is missing")] {
+            for (peer, asked) in kinds[kind].as_object()? {
+                for asked in asked.as_array()?.iter().filter(|asked| asked["optional"] != true) {
+                    let parents = asked["parents"].as_array()?.iter().filter_map(|parent| parent["name"].as_str());
+                    let parents = parents.collect::<Vec<_>>().join(" > ");
+                    let place = if importer == "." { String::new() } else { format!(" in {importer}") };
+                    issues.insert(format!("{peer} {verb} for {parents}{place}"));
+                }
+            }
+        }
+        for conflict in kinds["conflicts"].as_array()? {
+            issues.insert(format!("{} has no version that fits all", conflict.as_str()?));
         }
     }
-    check_settings(&settings)?;
-    // Without it, pnpm could take what has not waited.
-    settings.remove("minimumReleaseAgeStrict");
-    if job.exists(&beside(".npmrc")) {
-        copy.write(&beside(".npmrc"), &npmrc(&job.read(&beside(".npmrc"))?)?)?;
-    }
-    copy.write(job.file, job.text)?;
-    let age = WAIT_IN_DAYS * 24 * 60;
-    let age = match settings.remove("minimumReleaseAge") {
-        None => age,
-        Some(own) => own.as_u64().ok_or_else(|| left(WORKSPACE_FILE, "minimumReleaseAge"))?.max(age),
-    };
-    let excluded = excluded(job, settings.remove("minimumReleaseAgeExclude").as_ref())?;
-    settings.entry("packages").or_insert_with(|| Value::from(vec!["."]));
-    // JSON is YAML too.
-    copy.write(&beside(WORKSPACE_FILE), &Value::Object(settings).to_string())?;
-
-    let pnpm = |arguments: Vec<String>| copy.run(folder, "pnpm", &arguments, &[]);
-    check_version(pnpm(vec!["--version".to_owned()]))?;
-    let common = ["--lockfile-only", "--ignore-scripts", "--ignore-pnpmfile", "--config.blockExoticSubdeps=true"];
-    let common = || common.map(str::to_owned).into_iter();
-    let mut update: Vec<String> =
-        ["update", "--recursive", "--depth", "Infinity", "--no-save"].map(str::to_owned).into();
-    update.extend(common());
-    update.push(format!("--config.minimumReleaseAge={age}"));
-    update.extend(excluded.iter().map(|package| format!("--config.minimumReleaseAgeExclude={package}")));
-    update.extend(job.selected());
-    pnpm(update).map_err(|trouble| tool_failed("pnpm", trouble))?;
-    let mut accept: Vec<String> =
-        ["install", "--frozen-lockfile", "--config.minimumReleaseAge=0"].map(str::to_owned).into();
-    accept.extend(common());
-    pnpm(accept).map_err(|trouble| tool_failed("pnpm", trouble))?;
-    Ok(Updated {
-        text: copy.read(job.file)?,
-        unwaited: Box::new(move |name, version| is_excepted(&excluded, name, version)),
-    })
+    Some(issues)
 }
 
 fn check_version(version: Result<String, Trouble>) -> Result<(), Stop> {
@@ -226,7 +367,11 @@ fn importers(job: &Job) -> Result<BTreeSet<String>, Stop> {
     }
 }
 
-fn workspace(job: &Job, folder: &Path) -> Result<Map<String, Value>, Stop> {
+fn workspace(
+    job: &Job,
+    folder: &Path,
+    read: impl Fn(&str) -> Result<String, String>,
+) -> Result<Map<String, Value>, Stop> {
     let beside = folder.join(WORKSPACE_FILE).to_string_lossy().into_owned();
     if !job.exists(&beside) {
         let mut above = folder.ancestors().skip(1).map(|above| above.join(WORKSPACE_FILE));
@@ -235,7 +380,7 @@ fn workspace(job: &Job, folder: &Path) -> Result<Map<String, Value>, Stop> {
             None => Ok(Map::new()),
         };
     }
-    let settings: Option<Map<String, Value>> = serde_saphyr::from_str(&job.read(&beside)?)
+    let settings: Option<Map<String, Value>> = serde_saphyr::from_str(&read(&beside)?)
         .map_err(|error: serde_saphyr::Error| Stop::Failed(format!("{beside}: {}", error.without_snippet())))?;
     let settings = settings.unwrap_or_default();
     Ok(settings)

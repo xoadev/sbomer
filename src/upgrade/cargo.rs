@@ -1,13 +1,16 @@
 //! `Cargo.lock`. Cargo runs what its configuration names, which does not go to the copy, and nothing of a package.
 
-use super::lockfile::{Job, Updated, WAIT_IN_DAYS, read, steps_back, tool_failed};
+use super::exact::{Exact, Project};
+use super::lockfile::{Job, WAIT_IN_DAYS, read, steps_back, tool_failed};
+use crate::document::{self, Format};
 use crate::number::Number;
 use crate::pattern::pattern;
+use crate::reference;
 use crate::registry::Stop;
 use crate::tool::Copy;
 use crate::tracked;
 use regex::Regex;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 use toml::{Table, Value};
@@ -21,53 +24,153 @@ const DECISIVE: [&str; 7] = ["include", "patch", "paths", "registries", "registr
 /// What a dependency has when it does not come from crates.io.
 const FOREIGN: [&str; 3] = ["git", "registry", "registry-index"];
 
+static EXACT: LazyLock<Regex> =
+    LazyLock::new(|| pattern(r"^\s*=\s*([0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?)\s*$"));
 static CHANNEL: LazyLock<Regex> =
     LazyLock::new(|| pattern(r"^(?:[0-9]+\.[0-9]+(?:\.[0-9]+)?|stable|beta|nightly(?:-[0-9-]+)?)$"));
 
-pub fn update(job: &Job) -> Result<Updated, Stop> {
-    let folder = Path::new(job.file).parent().unwrap_or(Path::new(""));
-    let toolchain = settings(job, folder)?;
-    let copy = Copy::new()?;
-    let tracked = tracked::files(job.root)?;
-    for (file, text) in manifests(job, folder, &tracked)? {
-        copy.write(&file, &text)?;
-    }
-    for file in tracked.iter().filter(|file| file.ends_with(".rs")) {
-        // Cargo looks for the files of each target, and does not read them.
-        copy.write(file, "")?;
-    }
-    copy.write(job.file, job.text)?;
+pub struct Cargo<'job> {
+    job: &'job Job<'job>,
+    copy: Copy,
+    folder: PathBuf,
+    toolchain: Option<String>,
+    /// As they are before any exact version moves.
+    manifests: BTreeMap<String, String>,
+}
 
-    let age = if job.now { "0".to_owned() } else { format!("{WAIT_IN_DAYS} days") };
-    let mut variables = vec![("CARGO_REGISTRY_GLOBAL_MIN_PUBLISH_AGE", age.as_str())];
-    variables.extend(toolchain.as_deref().map(|channel| ("RUSTUP_TOOLCHAIN", channel)));
-    let cargo = |arguments: &[String]| {
-        copy.run(folder, "cargo", arguments, &variables).map_err(|trouble| tool_failed("cargo", trouble))
-    };
-    check_version(&cargo(&["--version".to_owned()])?)?;
-
-    let mut kept = BTreeSet::new();
-    loop {
-        let mut update = vec!["update".to_owned()];
-        update.extend(specs(job, &kept));
-        if update.len() > 1 || (job.names.is_empty() && kept.is_empty()) {
-            cargo(&update)?;
+impl<'job> Cargo<'job> {
+    pub fn new(job: &'job Job) -> Result<Self, Stop> {
+        let folder = Path::new(job.file).parent().unwrap_or(Path::new("")).to_owned();
+        let toolchain = settings(job, &folder)?;
+        let tracked = tracked::files(job.root)?;
+        let manifests = manifests(job, &folder, &tracked)?;
+        let cargo = Cargo { job, copy: Copy::new()?, folder, toolchain, manifests };
+        cargo.write(&HashMap::new())?;
+        for file in tracked.iter().filter(|file| file.ends_with(".rs")) {
+            // Cargo looks for the files of each target, and does not read them.
+            cargo.copy.write(file, "")?;
         }
-        let text = copy.read(job.file)?;
-        // Cargo goes back to an older version when the one that there is has not waited enough.
-        let back = steps_back(job.before, &read(job.file, &text)?);
-        let new: Vec<_> = back.into_iter().map(|back| back.name).filter(|name| !kept.contains(name)).collect();
-        if new.is_empty() {
-            // What goes back all the same is looked at with the rest of the lockfile.
-            break;
-        }
-        kept.extend(new);
-        copy.write(job.file, job.text)?;
+        cargo.copy.write(job.file, job.text)?;
+        check_version(&cargo.run(&["--version".to_owned()])?)?;
+        Ok(cargo)
     }
-    cargo(&["update", "--workspace", "--locked"].map(str::to_owned))?;
-    // Without the wait, it has no way to keep it for what a fix needs.
-    let now = job.now;
-    Ok(Updated { text: copy.read(job.file)?, unwaited: Box::new(move |_, _| now) })
+
+    fn write(&self, changed: &HashMap<String, String>) -> Result<(), String> {
+        let mut manifests = self.manifests.iter();
+        manifests.try_for_each(|(file, text)| self.copy.write(file, changed.get(file).unwrap_or(text)))
+    }
+
+    fn run(&self, arguments: &[String]) -> Result<String, Stop> {
+        let age = if self.job.now { "0".to_owned() } else { format!("{WAIT_IN_DAYS} days") };
+        let mut variables = vec![("CARGO_REGISTRY_GLOBAL_MIN_PUBLISH_AGE", age.as_str())];
+        variables.extend(self.toolchain.as_deref().map(|channel| ("RUSTUP_TOOLCHAIN", channel)));
+        self.copy.run(&self.folder, "cargo", arguments, &variables).map_err(|trouble| tool_failed("cargo", trouble))
+    }
+
+    fn accept(&self) -> Result<(), Stop> {
+        self.run(&["update", "--workspace", "--locked"].map(str::to_owned)).map(drop)
+    }
+}
+
+impl Project for Cargo<'_> {
+    fn update(&self) -> Result<(), Stop> {
+        let job = self.job;
+        let mut kept = BTreeSet::new();
+        loop {
+            let mut update = vec!["update".to_owned()];
+            update.extend(specs(job, &kept));
+            if update.len() > 1 || (job.names.is_empty() && kept.is_empty()) {
+                self.run(&update)?;
+            }
+            // Cargo goes back to an older version when the one that there is has not waited enough.
+            let back = steps_back(job.before, &read(job.file, &self.lockfile()?)?);
+            let new: Vec<_> = back.into_iter().map(|back| back.name).filter(|name| !kept.contains(name)).collect();
+            if new.is_empty() {
+                // What goes back all the same is looked at with the rest of the lockfile.
+                return self.accept();
+            }
+            kept.extend(new);
+            self.restore(job.text)?;
+        }
+    }
+
+    fn exacts(&self) -> Result<Vec<Exact>, Stop> {
+        let mut found = Vec::new();
+        for (file, text) in &self.manifests {
+            exacts_in(file, text, &table(file, text)?, &mut Vec::new(), &mut found)?;
+        }
+        Ok(found)
+    }
+
+    fn apply(&self, manifests: &HashMap<String, String>) -> Result<(), Stop> {
+        self.write(manifests)?;
+        self.run(&["update", "--workspace"].map(str::to_owned))?;
+        self.accept()
+    }
+
+    fn lockfile(&self) -> Result<String, Stop> {
+        Ok(self.copy.read(self.job.file)?)
+    }
+
+    fn restore(&self, lockfile: &str) -> Result<(), Stop> {
+        Ok(self.copy.write(self.job.file, lockfile)?)
+    }
+
+    /// Cargo has none: two versions that do not fit are an error.
+    fn peers(&self) -> Option<BTreeSet<String>> {
+        Some(BTreeSet::new())
+    }
+
+    /// Without the wait, it has no way to keep it for what a fix needs.
+    fn is_unwaited(&self, _name: &str, _version: &str) -> bool {
+        self.job.now
+    }
+}
+
+/// The dependencies of crates.io that a table has with an exact version, `=1.2.3`, and those of the tables inside it.
+fn exacts_in(
+    file: &str,
+    text: &str,
+    table: &Table,
+    path: &mut Vec<String>,
+    found: &mut Vec<Exact>,
+) -> Result<(), Stop> {
+    for (key, value) in table {
+        let Some(inside) = value.as_table() else { continue };
+        path.push(key.clone());
+        match key.replace('_', "-").as_str() {
+            "dependencies" | "dev-dependencies" | "build-dependencies" => {
+                for (name, asked) in inside {
+                    let version = asked.as_str().or_else(|| asked.get("version")?.as_str());
+                    let Some(exact) = version.and_then(|version| EXACT.captures(version)?.get(1)) else { continue };
+                    path.push(name.clone());
+                    path.extend(asked.is_table().then(|| "version".to_owned()));
+                    let bytes = document::locate(Format::Toml, text, path);
+                    path.truncate(path.len() - if asked.is_table() { 2 } else { 1 });
+                    let bytes = bytes.map_err(|error| Stop::Failed(format!("{file}: {error}")))?;
+                    let bytes = reference::unquoted(text, bytes);
+                    // An escape would leave it in another place.
+                    if Some(&text[bytes.clone()]) != version {
+                        return Err(Stop::Left(format!("{file} does not write `{name}` as it is")));
+                    }
+                    let package = asked.get("package").and_then(Value::as_str).unwrap_or(name);
+                    found.push(Exact {
+                        name: package.to_owned(),
+                        file: file.to_owned(),
+                        bytes: bytes.start + exact.start()..bytes.start + exact.end(),
+                        version: exact.as_str().to_owned(),
+                    });
+                }
+            }
+            // Each platform is a table inside `target`.
+            _ if key == "workspace" || key == "target" || path.first().is_some_and(|first| first == "target") => {
+                exacts_in(file, text, inside, path, found)?;
+            }
+            _ => {}
+        }
+        path.pop();
+    }
+    Ok(())
 }
 
 /// The manifests of the workspace of a lockfile, with their text: the one beside it, its members, and what they ask for

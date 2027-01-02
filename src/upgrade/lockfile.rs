@@ -2,7 +2,10 @@
 //! before and after, and not from what the tool prints.
 
 use super::back::{self, Back, Copy, Graph, Weight, line};
-use super::{Status, cargo, pnpm};
+use super::cargo::Cargo;
+use super::exact::{self, Moved, Outcome, Project};
+use super::pnpm::Pnpm;
+use super::{Place, Status};
 use crate::address::LOCAL;
 use crate::network::Network;
 use crate::package::{self, Packages};
@@ -12,6 +15,7 @@ use crate::tool::Trouble;
 use crate::{lockfile, tracked};
 use cargo_lock::Version;
 use serde::Serialize;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::path::Path;
@@ -32,8 +36,11 @@ pub struct Job<'job> {
     pub held: &'job BTreeSet<String>,
     /// Without the wait.
     pub now: bool,
+    pub no_major: bool,
     /// The files that change before the lockfile does, as they will be left.
     pub changed: &'job HashMap<String, String>,
+    /// The files that have been read, as they were the first time.
+    pub originals: &'job RefCell<HashMap<String, String>>,
 }
 
 impl Job<'_> {
@@ -41,7 +48,12 @@ impl Job<'_> {
         if let Some(text) = self.changed.get(file) {
             return Ok(text.clone());
         }
-        reference::read_file(self.root, file).map_err(|error| format!("{file}: {error}"))
+        if let Some(text) = self.originals.borrow().get(file) {
+            return Ok(text.clone());
+        }
+        let text = reference::read_file(self.root, file).map_err(|error| format!("{file}: {error}"))?;
+        self.originals.borrow_mut().insert(file.to_owned(), text.clone());
+        Ok(text)
     }
 
     /// Also when it is a link to nothing, which cannot be read then.
@@ -60,15 +72,6 @@ impl Job<'_> {
         }
         self.before.versions.keys().filter(|name| self.wants(name)).cloned().collect()
     }
-}
-
-/// Of a package, by its name and its version.
-pub type Is = Box<dyn Fn(&str, &str) -> bool>;
-
-pub struct Updated {
-    pub text: String,
-    /// Whether a version of a package can be younger than a week.
-    pub unwaited: Is,
 }
 
 /// Those of one package that a lockfile has.
@@ -120,8 +123,12 @@ struct PackageRow {
     to: BTreeSet<String>,
     /// The repository asks itself for the version that moves.
     direct: bool,
-    /// It goes to a major that was not there.
+    /// It goes to a major that was not there, or a manifest asks for another one.
     major: bool,
+    /// The other majors that have to move with this one.
+    together: Vec<String>,
+    /// Where a manifest asks for it with an exact version.
+    places: Vec<Place>,
     /// Why it does not move, or the date of what does not wait.
     reason: Option<String>,
 }
@@ -217,45 +224,59 @@ pub fn steps_back(before: &Contents, after: &Contents) -> BTreeSet<Back> {
     back::steps_back(&before.graph, &after.graph)
 }
 
-/// Works out a lockfile, and says what happens to it and its new text when it changes.
-pub fn upgrade(job: &Job, wait: Wait, network: &mut Network) -> (LockfileRow, Option<String>) {
-    match moved(job, wait, network) {
-        Ok((packages, goes_back, text)) => {
+/// Works out a lockfile, and says what happens to it and the new text of each file that changes, itself included.
+pub fn upgrade(job: &Job, wait: Wait, network: &mut Network) -> (LockfileRow, HashMap<String, String>) {
+    match work(job, wait, network) {
+        Ok(Work { packages, goes_back, mut changed }) => {
             let is_moved = |row: &&PackageRow| !matches!(row.status, PackageStatus::UpToDate | PackageStatus::Left);
             let moved = packages.iter().filter(is_moved).count();
             let gone_or_moved = packages.iter().filter(|row| row.status != PackageStatus::Added).count();
             let status = match moved {
                 // Somebody can get another version of those that there were.
-                0 if text != job.text => Status::Upgraded,
+                0 if changed.get(job.file).is_some_and(|text| text != job.text) => Status::Upgraded,
                 0 if packages.iter().any(|row| row.status == PackageStatus::Left) => Status::Left,
                 0 => Status::UpToDate,
                 _ => Status::Upgraded,
             };
             let unchanged = job.before.versions.len() - gone_or_moved;
             let row = LockfileRow { file: job.file.to_owned(), status, packages, goes_back, unchanged, reason: None };
-            (row, Some(text).filter(|text| text != job.text))
+            changed.retain(|file, text| file != job.file || text != job.text);
+            (row, changed)
         }
         Err(Stop::Left(reason)) => {
-            (LockfileRow::still(job.file, Status::Left, job.before.versions.len(), reason), None)
+            (LockfileRow::still(job.file, Status::Left, job.before.versions.len(), reason), HashMap::new())
         }
         Err(Stop::Failed(reason)) => {
-            (LockfileRow::still(job.file, Status::Failed, job.before.versions.len(), reason), None)
+            (LockfileRow::still(job.file, Status::Failed, job.before.versions.len(), reason), HashMap::new())
         }
     }
 }
 
-fn moved(job: &Job, wait: Wait, network: &mut Network) -> Result<(Vec<PackageRow>, Vec<BackRow>, String), Stop> {
+/// What the tool of a lockfile does to it.
+#[derive(Default)]
+struct Work {
+    packages: Vec<PackageRow>,
+    goes_back: Vec<BackRow>,
+    /// The new text of the lockfile and of the manifests.
+    changed: HashMap<String, String>,
+}
+
+fn work(job: &Job, wait: Wait, network: &mut Network) -> Result<Work, Stop> {
     let registry = registry(job.file).ok_or_else(not_yet)?;
-    let (text, unwaited) = if job.before.versions.keys().any(|name| job.wants(name)) {
-        let Updated { text, unwaited } = match registry {
-            Registry::Cargo => cargo::update(job)?,
-            _ => pnpm::update(job)?,
-        };
-        (text, unwaited)
-    } else {
-        (job.text.to_owned(), Box::new(|_: &str, _: &str| false) as Is)
+    if !job.before.versions.keys().any(|name| job.wants(name)) {
+        return Ok(Work::default());
+    }
+    let project: Box<dyn Project> = match registry {
+        Registry::Cargo => Box::new(Cargo::new(job)?),
+        _ => Box::new(Pnpm::new(job)?),
     };
+    project.update()?;
+    let Moved { mut outcomes, manifests } = exact::upgrade(job, project.as_ref(), job.no_major, wait, network)?;
+    let text = project.lockfile()?;
     let after = read(job.file, &text)?;
+    if let Some(reason) = lost_fix(job.before, &after, registry, network)? {
+        return Err(Stop::Left(reason));
+    }
     let mut goes_back = Vec::new();
     for back in steps_back(job.before, &after) {
         let source = Source::new(registry, &back.name).map_err(Stop::Left)?;
@@ -281,32 +302,27 @@ fn moved(job: &Job, wait: Wait, network: &mut Network) -> Result<(Vec<PackageRow
                 (_, true) => PackageStatus::Removed,
                 _ => PackageStatus::Upgraded,
             }
-        } else if job.names.contains(name) {
+        } else if job.names.contains(name) || outcomes.get(name).is_some_and(|outcome| outcome.reason.is_some()) {
             PackageStatus::UpToDate
         } else {
             continue;
         };
         let new: BTreeSet<String> = to.numbers.difference(&from.numbers).cloned().collect();
-        let lost = left_with_older(from, to);
-        let dates = if new.is_empty() && lost.is_empty() { HashMap::new() } else { source.dates(network)? };
-        // The last net: whoever got it, it can be a fix that somebody has just asked for.
-        if let Some(lost) = lost.iter().find(|lost| Wait::a_week().refuses(dates.get(**lost).copied()).is_some()) {
-            return Err(Stop::Left(format!(
-                "its tool takes {source} {lost} away, and leaves only older ones of its line"
-            )));
-        }
-        for version in new.iter().filter(|version| !unwaited(name, version)) {
+        let dates = if new.is_empty() { HashMap::new() } else { source.dates(network)? };
+        for version in new.iter().filter(|version| !project.is_unwaited(name, version)) {
             if let Some(reason) = Wait::a_week().refuses(dates.get(version).copied()) {
                 return Err(Stop::Left(format!("its tool takes {source} {version}, which {reason}")));
             }
         }
+        let outcome = outcomes.remove(name).unwrap_or_default();
         let (status, reason) = match status {
+            PackageStatus::UpToDate if outcome.reason.is_some() => (PackageStatus::Left, outcome.reason.clone()),
             PackageStatus::UpToDate => match not_taken(&source, to, wait, network)? {
                 Some(reason) => (PackageStatus::Left, Some(reason)),
                 None => (status, None),
             },
             _ if job.now && !new.is_empty() => (status, Some(ages(&new, &dates, wait))),
-            _ => (status, None),
+            _ => (status, outcome.reason.clone()),
         };
         rows.push(PackageRow {
             name: source.to_string(),
@@ -318,11 +334,15 @@ fn moved(job: &Job, wait: Wait, network: &mut Network) -> Result<(Vec<PackageRow
                 new
             },
             direct: is_direct(from, to),
-            major: is_to_another_major(from, to),
+            major: outcome.is_major || is_to_another_major(from, to),
+            together: outcome.together.iter().map(|other| format!("{}/{other}", registry.kind())).collect(),
+            places: outcome.places(),
             reason,
         });
     }
-    Ok((rows, goes_back, text))
+    let mut changed = manifests;
+    changed.insert(job.file.to_owned(), text);
+    Ok(Work { packages: rows, goes_back, changed })
 }
 
 /// Whether the repository asks itself for one of the versions that come or go, or for any when none does.
@@ -332,6 +352,29 @@ fn is_direct(from: &Versions, to: &Versions) -> bool {
         return !to.direct.is_empty();
     }
     moves.any(|version| from.direct.contains(version) || to.direct.contains(version))
+}
+
+/// The last net: a version that goes away while only older ones of its line are left can be a fix that somebody has just
+/// asked for, whoever got it, when it is less than a week old.
+pub fn lost_fix(
+    before: &Contents,
+    after: &Contents,
+    registry: Registry,
+    network: &mut Network,
+) -> Result<Option<String>, Stop> {
+    let none = Versions::default();
+    for (name, from) in &before.versions {
+        let lost = left_with_older(from, after.versions.get(name).unwrap_or(&none));
+        if lost.is_empty() {
+            continue;
+        }
+        let source = Source::new(registry, name).map_err(Stop::Left)?;
+        let dates = source.dates(network)?;
+        if let Some(lost) = lost.iter().find(|lost| Wait::a_week().refuses(dates.get(**lost).copied()).is_some()) {
+            return Ok(Some(format!("its tool takes {source} {lost} away, and leaves only older ones of its line")));
+        }
+    }
+    Ok(None)
 }
 
 /// The versions that go away while only older ones of their line are left.
@@ -374,6 +417,20 @@ fn not_taken(source: &Source, here: &Versions, wait: Wait, network: &mut Network
 fn ages(versions: &BTreeSet<String>, dates: &HashMap<String, OffsetDateTime>, wait: Wait) -> String {
     let ages = versions.iter().map(|version| format!("{version} is {}", wait.age(dates.get(version).copied())));
     ages.collect::<Vec<_>>().join(", ")
+}
+
+impl Outcome {
+    /// Where its version is written, when it moves.
+    fn places(&self) -> Vec<Place> {
+        let Some(to) = &self.to else { return Vec::new() };
+        let place = |(file, line, from): &(String, usize, String)| Place {
+            file: file.clone(),
+            line: *line,
+            from: from.clone(),
+            to: to.to_string(),
+        };
+        self.places.iter().map(place).collect()
+    }
 }
 
 impl LockfileRow {
@@ -430,6 +487,13 @@ impl fmt::Display for PackageRow {
         }?;
         if self.direct && self.status == PackageStatus::Upgraded {
             formatter.write_str(" (direct)")?;
+        }
+        if !self.places.is_empty() {
+            let places: Vec<_> = self.places.iter().map(|place| format!("{}:{}", place.file, place.line)).collect();
+            write!(formatter, " in {}", places.join(", "))?;
+        }
+        if !self.together.is_empty() {
+            write!(formatter, ", together with {}", self.together.join(", "))?;
         }
         self.reason.iter().try_for_each(|reason| write!(formatter, ": {reason}"))
     }

@@ -317,7 +317,13 @@ be in the `PATH`: pnpm 10.19 or later, or Cargo 1.100 or later, the first ones t
 version to be a week old without losing what is there. Any other lockfile is left.
 
 - **Indirect packages, and those asked for with a range**, go to the newest version that what asks
-  for them allows. No manifest changes, so one asked for with an exact version stays.
+  for them allows.
+- **Direct packages with an exact version** (`1.2.3` in a `package.json` or in a catalog, `=1.2.3`
+  in a `Cargo.toml`) go to the newest one by the rules of any other name, in every manifest at once.
+  First those that are not a major, all together, and then each major on its own; one that does not
+  fit is tried with those whose name starts the same, and stays if it still does not. In pnpm, a
+  version whose peers do not fit stays too, and every major does with a pnpm before 11, which cannot
+  say it.
 - **What is there and is not a week old yet stays**, and does not stop the others.
 - **Nothing goes back**: the lockfile is left if somebody that is still there gets an older version
   than before. Two cases are only said, in a line that starts with `goes back`, with who gets it:
@@ -330,10 +336,12 @@ version to be a week old without losing what is there. Any other lockfile is lef
   because who asked for it changed too is not seen.
 - **A package that `sbomer.yaml` names too** does not move, neither in one place nor in the other.
 
-Each package that moves has its line, and the others are counted. One that goes to a major that the
-lockfile did not have is marked, and `--no-major` does not stop it: who asks for it decides. With
-`--json`, they are in `lockfiles`. A package is named by its type and its name, and then it says why
-it does not move:
+Each package that moves has its line, as one with an exact version that stays and is not the newest,
+and the others are counted. One that goes to a major that the lockfile did not have is marked.
+`--no-major` keeps those with an exact version in theirs, and does not stop the others: who asks for
+them decides. With `--json`, they are in `lockfiles`: a major with `places` is one of a manifest,
+and `together` has those that it needs beside it. A package is named by its type and its name, and
+then it says why it does not move:
 
 ```sh
 sbomer upgrade npm/leaflet
