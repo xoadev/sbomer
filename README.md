@@ -324,6 +324,7 @@ version to be a week old without losing what is there. Any other lockfile is lef
   repository, that gets a version that the lockfile already had, while the newer one, or a later one
   of its line, stays for others. It still stops if the newer one is less than a week old or has no
   date. So a fix that is older can be lost by an indirect package, and that line is what says it.
+  A package that goes away is not followed to the one that takes its place.
 - **A package that `sbomer.yaml` names too** does not move, neither in one place nor in the other.
 
 Each package that moves has its line, and the others are counted. One that goes to a major that the

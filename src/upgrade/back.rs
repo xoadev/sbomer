@@ -25,8 +25,18 @@ pub struct Back {
     pub to: Version,
     /// Who gets it. None when nobody that was there does, and only the list of versions tells it.
     pub who: Option<String>,
+    pub weight: Weight,
+}
+
+/// What a step back does to the lockfile, when the version that is lost is at least a week old. Any other stops it: it can
+/// be a fix that somebody has just asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Weight {
+    /// A line that goes away, and not a fix.
+    Passes,
     /// Nothing comes in that was not there, nor does what is newer go away: others get it.
-    pub is_within: bool,
+    IsSaid,
+    Stops,
 }
 
 /// Who asks, by what: the line of its version and not the version, which can move too, and a variant for each set of its
@@ -37,29 +47,79 @@ pub fn steps_back(before: &[Link], after: &[Link]) -> BTreeSet<Back> {
     let (gets, gets_now) = (by_asker(before), by_asker(after));
     let (versions, versions_now) = (by_name(before), by_name(after));
     let mut back = BTreeSet::new();
-    for (asker @ (who, version, _, name), got) in &gets {
-        let Some(now) = gets_now.get(asker) else { continue };
-        for (from, to) in older(got, now) {
+    for (asker @ (who, version, alias, name), got) in &gets {
+        // The one that is left can be of another major, and there before.
+        let others = || gets_now.iter().filter(|(other, _)| (other.0, other.2, other.3) == (*who, *alias, *name));
+        let now = match gets_now.get(asker) {
+            Some(now) => now.clone(),
+            None => others().flat_map(|(_, now)| now.clone()).collect(),
+        };
+        let steps = if gets_now.contains_key(asker) { older(got, &now) } else { left_with_older(got, &now) };
+        for (from, to) in steps {
             let is_within = versions[name].contains(&to) && has_as_new(&versions_now[name], &from);
-            let who = if version.is_some() { (*who).to_owned() } else { format!("{who} of the repository") };
-            let is_within = is_within && version.is_some();
-            back.insert(Back { name: (*name).to_owned(), from, to, who: Some(who), is_within });
+            back.insert(Back {
+                name: (*name).to_owned(),
+                from,
+                to,
+                who: Some(if version.is_some() { (*who).to_owned() } else { format!("{who} of the repository") }),
+                weight: if is_within && version.is_some() { Weight::IsSaid } else { Weight::Stops },
+            });
         }
     }
     for (name, were) in &versions {
         let Some(now) = versions_now.get(name) else { continue };
         for to in now.difference(were) {
-            // It takes the place of one of its line that was older.
             let takes_a_place = were.difference(now).any(|gone| line(gone) == line(to) && gone < to);
-            let replaces = |gone: &&Version| to < *gone && !(takes_a_place && line(gone) != line(to));
-            for from in were.difference(now).filter(replaces).filter(|gone| !has_as_new(now, gone)) {
-                let back_to =
-                    Back { name: (*name).to_owned(), from: from.clone(), to: to.clone(), who: None, is_within: false };
-                back.insert(back_to);
+            for from in were.difference(now).filter(|gone| to < *gone && !has_as_new(now, gone)) {
+                let fates = || {
+                    before
+                        .iter()
+                        .filter(|link| link.name == *name && link.gets == *from)
+                        .map(|link| fate(link, before, after))
+                };
+                let is_another_line = line(from) != line(to);
+                if is_another_line && fates().all(|fate| fate == Fate::GetsNewer) {
+                    continue;
+                }
+                let passes = is_another_line && takes_a_place && fates().all(|fate| fate != Fate::GetsOlder);
+                back.insert(Back {
+                    name: (*name).to_owned(),
+                    from: from.clone(),
+                    to: to.clone(),
+                    who: None,
+                    weight: if passes { Weight::Passes } else { Weight::Stops },
+                });
             }
         }
     }
     back
+}
+
+/// What happens to who got a version, whatever its own is now.
+#[derive(PartialEq, Eq)]
+enum Fate {
+    GetsNewer,
+    /// It is not there, or has fewer variants than it had.
+    GoesAway,
+    GetsOlder,
+}
+
+fn fate(link: &Link, before: &[Link], after: &[Link]) -> Fate {
+    let same = |other: &&Link| (&other.who, &other.alias, &other.name) == (&link.who, &link.alias, &link.name);
+    if after.iter().filter(same).any(|now| now.gets >= link.gets) {
+        Fate::GetsNewer
+    } else if after.iter().filter(same).count() < before.iter().filter(same).count() {
+        Fate::GoesAway
+    } else {
+        Fate::GetsOlder
+    }
+}
+
+/// The versions whose place nobody takes, when who got one is left only with older ones of its line.
+fn left_with_older(gone: &[Version], now: &[Version]) -> Vec<(Version, Version)> {
+    let newest = |gone: &Version| now.iter().filter(|version| line(version) == line(gone)).max();
+    let step = |gone: &Version| Some((gone.clone(), newest(gone).filter(|newest| *newest < gone)?.clone()));
+    gone.iter().filter_map(step).collect()
 }
 
 fn by_asker(links: &[Link]) -> BTreeMap<Asker<'_>, Vec<Version>> {
@@ -103,10 +163,11 @@ fn older(before: &[Version], after: &[Version]) -> Vec<(Version, Version)> {
         if !now.is_empty() {
             let were = of_line(&mut gone);
             let rest = compare(were, now, &mut steps);
-            gone.extend(rest);
+            steps.extend(left_with_older(&rest, after));
         }
     }
-    compare(gone, new, &mut steps);
+    let rest = compare(gone, new, &mut steps);
+    steps.extend(left_with_older(&rest, after));
     steps
 }
 
@@ -157,11 +218,21 @@ mod tests {
         asks.iter().map(link).collect()
     }
 
-    /// What goes back, as `1.0.5 1.0.4`, with a `?` when it is within what there was.
+    /// What goes back, as `1.0.5 1.0.4`, with a `?` when it is only said and a `-` when it passes.
     fn steps(before: Asks, after: Asks) -> Vec<String> {
         let back = steps_back(&links(before), &links(after));
-        let steps =
-            back.iter().map(|back| format!("{} {}{}", back.from, back.to, if back.is_within { "?" } else { "" }));
+        let steps = back.iter().map(|back| {
+            format!(
+                "{} {}{}",
+                back.from,
+                back.to,
+                match back.weight {
+                    Weight::Stops => "",
+                    Weight::IsSaid => "?",
+                    Weight::Passes => "-",
+                }
+            )
+        });
         steps.collect::<BTreeSet<_>>().into_iter().collect()
     }
 
@@ -176,13 +247,12 @@ mod tests {
                 &[("x@1.0.0", "6.16.0"), ("y@1.0.0", "6.17.1")],
                 &[("x@1.0.0", "6.16.0"), ("y@1.0.0", "6.17.2"), ("z@1.0.0", "6.16.3")],
             ),
-            // Two variants by their peers, and the second goes away.
-            (&[("x@1.0.0", "1.0.5"), ("x@1.0.0", "2.0.3")], &[("x@1.0.0", "1.0.6")]),
-            // One of them was there already.
-            (&[("x@1.0.0", "1.0.5"), ("x@1.1.0", "1.0.4")], &[("x@1.1.0", "1.0.4")]),
             (&[("x:a@1.0.0", "1.0.5"), ("x:o@1.0.0", "2.0.3")], &[("x:a@1.0.0", "1.0.6"), ("x:o@1.0.0", "2.0.4")]),
             (&[("x@1.0.0", "1.0.5")], &[]),
             (&[("x@1.0.0", "1.0.5")], &[("x@1.0.0", "3.0.0")]),
+            // Each in its own line, and one goes to another major.
+            (&[("x@1.0.0", "1.0.5"), ("y@1.0.0", "2.0.3")], &[("x@1.0.0", "1.0.6"), ("y@2.0.0", "3.0.0")]),
+            (&[("y@1.0.0", "2.0.3")], &[("y@1.0.0", "3.0.0"), ("z@1.0.0", "1.9.0")]),
         ];
         for (before, after) in cases {
             assert_eq!(steps(before, after), [""; 0], "{before:?} {after:?}");
@@ -212,8 +282,43 @@ mod tests {
             (&[("x@1.0.0", "1.0.5")], &[("x@1.0.0", "1.2.0"), ("x@1.1.0", "1.0.4")], "1.0.5 1.0.4"),
         ];
         for (before, after, step) in cases {
+            let steps = steps(before, after);
+            assert!(steps.iter().any(|found| found == step), "{before:?} {after:?}: {steps:?}");
+        }
+    }
+
+    #[test]
+    fn two_variants_that_are_joined_in_the_older_one_go_back() {
+        let cases: &[(Asks, Asks, &str)] = &[
+            (&[("x@1.0.0", "1.10.0"), ("x@1.0.0", "1.9.1")], &[("x@1.0.0", "1.9.1")], "1.10.0 1.9.1"),
+            (&[("x@1.0.0", "1.10.0"), ("x@1.1.0", "1.9.1")], &[("x@1.1.0", "1.9.1")], "1.10.0 1.9.1"),
+            (
+                &[("x@1.0.0", "1.10.0"), ("x@1.0.0", "1.9.1"), ("y@1.0.0", "1.10.0")],
+                &[("x@1.0.0", "1.9.1"), ("y@1.0.0", "1.10.0")],
+                "1.10.0 1.9.1?",
+            ),
+            // Three copies, of two majors, and one is left.
+            (
+                &[("x@1.0.0", "1.10.0"), ("x@1.0.0", "1.9.1"), ("x@2.0.0", "1.9.1"), ("y@1.0.0", "1.10.0")],
+                &[("x@2.0.0", "1.9.1"), ("y@1.0.0", "1.10.0")],
+                "1.10.0 1.9.1?",
+            ),
+        ];
+        for (before, after, step) in cases {
             assert_eq!(steps(before, after), [*step], "{before:?} {after:?}");
         }
+        let joined_in_the_newer: Asks = &[("x@1.0.0", "1.10.0")];
+        assert_eq!(steps(&[("x@1.0.0", "1.10.0"), ("x@1.0.0", "1.9.1")], joined_in_the_newer), [""; 0]);
+    }
+
+    #[test]
+    fn a_line_that_goes_away_passes_only_when_who_got_it_does_too() {
+        // Two variants by their peers, and the second goes away.
+        let before: Asks = &[("x@1.0.0", "1.0.5"), ("x@1.0.0", "2.0.3")];
+        assert_eq!(steps(before, &[("x@1.0.0", "1.0.6")]), ["2.0.3 1.0.6-"]);
+        // Who got it is there, with the older line.
+        let before: Asks = &[("x@1.0.0", "1.0.5"), ("y@1.0.0", "2.0.3")];
+        assert_eq!(steps(before, &[("x@1.0.0", "1.0.6"), ("y@2.0.0", "1.0.6")]), ["2.0.3 1.0.6"]);
     }
 
     #[test]

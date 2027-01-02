@@ -1,7 +1,7 @@
 //! Moves the packages of a lockfile with the tool that wrote it. What is said of them comes from comparing the lockfile
 //! before and after, and not from what the tool prints.
 
-use super::back::{self, Back, Link, line};
+use super::back::{self, Back, Link, Weight, line};
 use super::{Status, cargo, pnpm};
 use crate::address::LOCAL;
 use crate::network::Network;
@@ -261,10 +261,10 @@ fn moved(job: &Job, wait: Wait, network: &mut Network) -> Result<(Vec<PackageRow
         let name = source.to_string();
         let row = BackRow { name, from: back.from.to_string(), to: back.to.to_string(), who: back.who };
         // One that has not waited a week is a fix that somebody asked for without it.
-        if !back.is_within || Wait::a_week().refuses(date).is_some() {
+        if back.weight == Weight::Stops || Wait::a_week().refuses(date).is_some() {
             return Err(Stop::Left(format!("its tool goes back: {row}")));
         }
-        goes_back.push(row);
+        goes_back.extend((back.weight == Weight::IsSaid).then_some(row));
     }
     let after = after.versions;
     let none = Versions::default();

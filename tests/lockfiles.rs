@@ -640,3 +640,56 @@ fn a_step_back_within_what_there_was_is_said_unless_it_can_be_a_fix() {
         assert_eq!(lockfile.matches("leaf: 1.9.1").count() == 2, said == back, "{lockfile}");
     }
 }
+
+/// Two copies of a package by its peers, that pnpm joins in the one with the older version.
+#[test]
+fn copies_that_are_joined_go_back_too() {
+    for (days, is_said) in [(Some(20), true), (Some(2), false)] {
+        let registries = Registries::new();
+        let peers = [("leaf", "^1.0.0"), ("peer:host", "*")];
+        registries.npm_package("copied", &[(("1.0.0", Some(99)), &peers), (("2.0.0", Some(99)), &peers)]);
+        registries.npm_package("keeps", &[(("1.0.0", Some(99)), &[("leaf", "^1.0.0")])]);
+        registries.npm_package("host", &[(("1.0.0", Some(99)), &[]), (("2.0.0", Some(99)), &[])]);
+        registries.npm_package("leaf", &[(("1.9.1", Some(99)), &[]), (("1.10.0", days), &[])]);
+        let asks = |copied: &str, host: &str| {
+            format!(r#"{{"dependencies": {{"copied": "{copied}", "host": "{host}", "keeps": "1.0.0"}}}}"#)
+        };
+        let root = workspace(
+            &[(".", &asks("1.0.0", "1.0.0")), ("one", &asks("1.0.0", "2.0.0")), ("two", &asks("2.0.0", "2.0.0"))],
+            "packages: [one, two]\n",
+            &registries,
+        );
+        let file = root.path().join("pnpm-lock.yaml");
+        let lockfile = std::fs::read_to_string(&file).unwrap();
+        let older = |lockfile: &str, copy: &str| {
+            let (start, rest) = lockfile.split_once(copy).unwrap();
+            format!("{start}{copy}{}", rest.replacen("leaf: 1.10.0", "leaf: 1.9.1", 1))
+        };
+        // The second and the third get the older one, which is then the only one that is left of the three.
+        let snapshots = lockfile.find("\nsnapshots:").unwrap();
+        let (top, snapshots) = lockfile.split_at(snapshots);
+        let snapshots = older(&older(snapshots, "copied@1.0.0(host@2.0.0):"), "copied@2.0.0(host@2.0.0):");
+        let leaf = "  leaf@1.10.0:\n    resolution: {integrity: sha512-AQI=}\n";
+        assert!(top.contains(leaf), "{top}");
+        let before =
+            format!("{}{}", top.replace(leaf, &format!("{leaf}\n{}", leaf.replace("1.10.0", "1.9.1"))), snapshots)
+                .replace("\n  leaf@1.10.0: {}\n", "\n  leaf@1.10.0: {}\n\n  leaf@1.9.1: {}\n");
+        std::fs::write(&file, &before).unwrap();
+        let joined = before.replace("version: 1.0.0(host@1.0.0)", "version: 2.0.0(host@2.0.0)");
+        let joined = joined.replace("version: 1.0.0(host@2.0.0)", "version: 2.0.0(host@2.0.0)");
+        let (top, snapshots) = joined.split_at(joined.find("\nsnapshots:").unwrap());
+        let copies = snapshots.split("\n\n").filter(|copy| !copy.contains("copied@1.0.0"));
+        let joined = format!("{top}{}", copies.collect::<Vec<_>>().join("\n\n"));
+        let after = root.path().join("joined");
+        std::fs::write(&after, joined).unwrap();
+        let script = format!(
+            "case $1 in\n  --version) echo 12.0.0 ;;\n  update) cp '{}' pnpm-lock.yaml ;;\nesac\n",
+            after.display()
+        );
+        registries.tool("pnpm", &script);
+        let output = registries.sbomer("upgrade", root.path(), &[]);
+        let said = text(&output.stdout);
+        assert!(said.contains("goes back: npm/leaf: 1.10.0 -> 1.9.1 for copied\n"), "{said}{before}");
+        assert_eq!(said.starts_with("upgraded: "), is_said, "{said}");
+    }
+}
